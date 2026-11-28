@@ -48,7 +48,7 @@ fn pluralize_snake(pascal: &str) -> String {
     }
 }
 
-#[proc_macro_derive(ClrinfCrud, attributes(clrinf_crud, crud_ignore))]
+#[proc_macro_derive(ClrinfCrud, attributes(clrinf_crud, crud_ignore, crud_version))]
 pub fn derive_clrinf_crud(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
     match expand(&input) {
@@ -122,6 +122,7 @@ fn expand(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
 
     let mut id_field: Option<&syn::Field> = None;
     let mut tenant_field: Option<&syn::Field> = None;
+    let mut version_field: Option<&syn::Field> = None;
     let mut dto_fields: Vec<&syn::Field> = Vec::new();
     let mut ignored_fields: Vec<&syn::Field> = Vec::new();
 
@@ -131,11 +132,25 @@ fn expand(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
             .as_ref()
             .expect("named field always has ident")
             .to_string();
+        let is_version = field
+            .attrs
+            .iter()
+            .any(|a| a.path().is_ident("crud_version"));
+        let is_ignored = field.attrs.iter().any(|a| a.path().is_ident("crud_ignore"));
+
         if fname == id_name {
             id_field = Some(field);
         } else if fname == tenant_name {
             tenant_field = Some(field);
-        } else if field.attrs.iter().any(|a| a.path().is_ident("crud_ignore")) {
+        } else if is_version {
+            if version_field.is_some() {
+                return Err(syn::Error::new_spanned(
+                    field,
+                    "Only one #[crud_version] field is supported per struct",
+                ));
+            }
+            version_field = Some(field);
+        } else if is_ignored {
             ignored_fields.push(field);
         } else {
             dto_fields.push(field);
@@ -183,6 +198,22 @@ fn expand(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
         let fi = f.ident.as_ref().unwrap();
         quote! { #fi: ::core::default::Default::default() }
     });
+    let version_assigns = version_field.iter().map(|f| {
+        let fi = f.ident.as_ref().unwrap();
+        quote! { #fi: 1 as _ }
+    });
+    let version_methods = version_field.map(|f| {
+        let fi = f.ident.as_ref().unwrap();
+        quote! {
+            fn version(&self) -> ::core::option::Option<i64> {
+                ::core::option::Option::Some(self.#fi as i64)
+            }
+
+            fn set_version(&mut self, version: i64) {
+                self.#fi = version as _;
+            }
+        }
+    });
     let update_assigns = dto_fields.iter().map(|f| {
         let fi = f.ident.as_ref().unwrap();
         quote! { self.#fi = dto.#fi; }
@@ -223,6 +254,8 @@ fn expand(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
             fn set_tenant_id(&mut self, tenant_id: String) {
                 self.#tenant_ident = tenant_id;
             }
+
+            #version_methods
         }
 
         impl ::clrinf_core::crud::CrudMetadata for #ident {
@@ -240,6 +273,7 @@ fn expand(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
                     #tenant_ident: tenant_id,
                     #(#create_assigns,)*
                     #(#ignored_assigns,)*
+                    #(#version_assigns,)*
                 }
             }
 

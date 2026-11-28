@@ -186,4 +186,53 @@ mod tests {
             .unwrap();
         assert_eq!(res_put.status(), StatusCode::METHOD_NOT_ALLOWED);
     }
+
+    #[tokio::test]
+    async fn crud_version_derive_enforces_optimistic_locking() {
+        use clrinf_core::crud::CrudEntity;
+        use clrinf_macros::ClrinfCrud;
+        use serde::{Deserialize, Serialize};
+
+        #[derive(Debug, Clone, Serialize, Deserialize, ClrinfCrud)]
+        #[clrinf_crud(route = "/api/docs")]
+        struct Doc {
+            id: String,
+            tenant_id: String,
+            title: String,
+            #[crud_version]
+            version: i64,
+        }
+
+        let store = Arc::new(InMemoryCrudStore::<Doc>::new());
+        let app = crud_router::<Doc, _>(store, Arc::new(CrudRuleRunner::new()))
+            .layer(middleware::from_fn(context_middleware));
+
+        let create_resp = app
+            .clone()
+            .oneshot(req_with_tenant(
+                "POST",
+                "/api/docs",
+                "tenant-v",
+                Some(json!({ "title": "Spec v1" })),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(create_resp.status(), StatusCode::CREATED);
+        assert_eq!(create_resp.headers()["etag"], "\"1\"");
+        let created: Doc =
+            serde_json::from_slice(&to_bytes(create_resp.into_body(), 16384).await.unwrap())
+                .unwrap();
+        assert_eq!(created.version(), Some(1));
+
+        let put_req = Request::builder()
+            .method("PUT")
+            .uri(format!("/api/docs/{}", created.id))
+            .header("x-tenant-id", "tenant-v")
+            .header("if-match", "\"2\"")
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"title":"Conflict"}"#))
+            .unwrap();
+        let conflict_resp = app.oneshot(put_req).await.unwrap();
+        assert_eq!(conflict_resp.status(), StatusCode::CONFLICT);
+    }
 }

@@ -97,6 +97,98 @@ impl<TContext: Send + Sync> RulePipeline<TContext> {
         self
     }
 
+    /// Adds a synchronous predicate-based rule without defining a dedicated rule struct.
+    pub fn check(
+        self,
+        priority: i32,
+        code: impl Into<String>,
+        predicate: impl Fn(&TContext, &RequestContext) -> bool + Send + Sync + 'static,
+        message: impl Into<String>,
+    ) -> Self {
+        let code = code.into();
+        let message = message.into();
+        self.check_result(priority, move |ctx, req_ctx| {
+            if predicate(ctx, req_ctx) {
+                Ok(())
+            } else {
+                Err(BusinessRuleViolation::new(code.clone(), message.clone()))
+            }
+        })
+    }
+
+    /// Adds a synchronous closure rule returning `Result<(), BusinessRuleViolation>`.
+    pub fn check_result(
+        self,
+        priority: i32,
+        check: impl Fn(&TContext, &RequestContext) -> Result<(), BusinessRuleViolation>
+            + Send
+            + Sync
+            + 'static,
+    ) -> Self {
+        struct SyncFnRule<F> {
+            priority: i32,
+            check: F,
+        }
+
+        #[async_trait]
+        impl<TContext, F> BusinessRule<TContext> for SyncFnRule<F>
+        where
+            TContext: Send + Sync,
+            F: Fn(&TContext, &RequestContext) -> Result<(), BusinessRuleViolation> + Send + Sync,
+        {
+            fn priority(&self) -> i32 {
+                self.priority
+            }
+
+            async fn evaluate(
+                &self,
+                context: &TContext,
+                request_context: &RequestContext,
+            ) -> RuleResult {
+                match (self.check)(context, request_context) {
+                    Ok(()) => RuleResult::success(),
+                    Err(v) => RuleResult::failed(v.error_code, v.message),
+                }
+            }
+        }
+
+        self.add_rule(SyncFnRule { priority, check })
+    }
+
+    /// Adds an asynchronous closure rule returning `Future<Output = RuleResult>`.
+    pub fn check_async<F, Fut>(self, priority: i32, check: F) -> Self
+    where
+        F: Fn(&TContext, &RequestContext) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = RuleResult> + Send + 'static,
+    {
+        struct AsyncFnRule<F> {
+            priority: i32,
+            check: F,
+        }
+
+        #[async_trait]
+        impl<TContext, F, Fut> BusinessRule<TContext> for AsyncFnRule<F>
+        where
+            TContext: Send + Sync,
+            F: Fn(&TContext, &RequestContext) -> Fut + Send + Sync,
+            Fut: std::future::Future<Output = RuleResult> + Send,
+        {
+            fn priority(&self) -> i32 {
+                self.priority
+            }
+
+            async fn evaluate(
+                &self,
+                context: &TContext,
+                request_context: &RequestContext,
+            ) -> RuleResult {
+                (self.check)(context, request_context).await
+            }
+        }
+
+        self.add_rule(AsyncFnRule { priority, check })
+    }
+
     /// Evaluates all rules sequentially. Halts immediately on the first failure (short-circuit).
     pub async fn evaluate(
         &self,
@@ -115,5 +207,58 @@ impl<TContext: Send + Sync> RulePipeline<TContext> {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct SampleInput {
+        name: String,
+    }
+
+    #[tokio::test]
+    async fn closure_pipeline_runs_sync_and_async_in_priority_order() {
+        let pipeline = RulePipeline::<SampleInput>::new()
+            .check_async(20, |input, _ctx| {
+                let len = input.name.len();
+                async move {
+                    if len < 3 {
+                        RuleResult::failed("TOO_SHORT", "Minimum 3 chars")
+                    } else {
+                        RuleResult::success()
+                    }
+                }
+            })
+            .check(
+                10,
+                "EMPTY_NAME",
+                |input, _ctx| !input.name.trim().is_empty(),
+                "Name required",
+            );
+
+        let req_ctx = RequestContext::new("t1", "c1", "a1").unwrap();
+        let err = pipeline
+            .evaluate(&SampleInput { name: " ".into() }, &req_ctx)
+            .await
+            .unwrap_err();
+        assert_eq!(err.error_code, "EMPTY_NAME");
+
+        let err2 = pipeline
+            .evaluate(&SampleInput { name: "ab".into() }, &req_ctx)
+            .await
+            .unwrap_err();
+        assert_eq!(err2.error_code, "TOO_SHORT");
+
+        pipeline
+            .evaluate(
+                &SampleInput {
+                    name: "valid".into(),
+                },
+                &req_ctx,
+            )
+            .await
+            .unwrap();
     }
 }

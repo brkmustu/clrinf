@@ -11,4 +11,5 @@ members = [
     "examples/crm-monolith",
     "examples/ecommerce-monolith",
 ]
+exclude = ["crates/clrinf-parsql"]
 resolver = "2"

@@ -197,6 +197,32 @@ impl<T: CrudEntity> CrudStore<T> for SqliteCrudStore<T> {
         let payload = serde_json::to_string(&entity)
             .map_err(|e| CrudError::Validation(format!("Failed to serialize entity: {e}")))?;
         let conn = self.lock_conn()?;
+        if let Some(next_version) = entity.version() {
+            let select_sql = format!(
+                "SELECT payload FROM {} WHERE tenant_id = ?1 AND id = ?2",
+                self.table
+            );
+            let existing_raw: Option<String> = conn
+                .query_row(&select_sql, params![tenant_id, id], |row| row.get(0))
+                .optional()
+                .map_err(|e| CrudError::Storage(format!("SQLite read failed: {e}")))?;
+            let Some(existing_raw) = existing_raw else {
+                return Err(CrudError::NotFound(format!(
+                    "entity '{}' not found",
+                    entity.id()
+                )));
+            };
+            let existing: T = serde_json::from_str(&existing_raw)
+                .map_err(|e| CrudError::Storage(format!("Failed to decode entity: {e}")))?;
+            if let Some(curr_version) = existing.version() {
+                if next_version <= curr_version {
+                    return Err(CrudError::Conflict(format!(
+                        "stale version for entity '{}': expected > {curr_version}, got {next_version}",
+                        entity.id()
+                    )));
+                }
+            }
+        }
         let sql = format!(
             "UPDATE {} SET payload = ?3 WHERE tenant_id = ?1 AND id = ?2",
             self.table

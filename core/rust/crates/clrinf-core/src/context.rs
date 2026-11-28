@@ -83,4 +83,19 @@ impl RequestContext {
         self.validate()?;
         Self::new(&self.tenant_id, &self.correlation_id, cause)
     }
+
+    /// Returns a derived context with an updated tenant identifier while preserving
+    /// correlation and causation identifiers (useful when enriching an anonymous/root
+    /// context after authentication).
+    pub fn with_tenant(&self, tenant_id: impl Into<String>) -> Result<Self, ValidationError> {
+        let tenant = tenant_id.into();
+        validate_identifier(&tenant, "tenant_id")?;
+        validate_identifier(&self.correlation_id, "correlation_id")?;
+        validate_identifier(&self.causation_id, "causation_id")?;
+        Ok(Self {
+            tenant_id: tenant,
+            correlation_id: self.correlation_id.clone(),
+            causation_id: self.causation_id.clone(),
+        })
+    }
 }

@@ -31,7 +31,17 @@ onun her API'sinin dört dilde birebir bulunduğu anlamına gelmez.
 
 Temel çekirdeği kullanmak için PostgreSQL, Cedar, NATS, Nomad veya Docker
 gerekmemelidir. Çok kiracılı kullanımda tenant izolasyonu zorunlu sonuçtur;
-RLS bunun PostgreSQL'e özgü uygulama seçeneklerinden biridir.
+RLS bunun PostgreSQL'e özgü uygulama seçeneklerinden biridir. Rust tarafında
+`clrinf-adapters` SQLite ve PostgreSQL (`--features sqlite`, `--features postgres`)
+kalıcılık/güvenlik/HTTP adaptörleri sağlarken,
+[`clrinf-parsql`](../../core/rust/crates/clrinf-parsql/README.md) paketi `parsql`
+(SQLite / deadpool-postgres / ScramDB) kullanan projeler için doğal birleştirilmiş
+outbox, idempotency, CRUD ve hata eşleme adaptörleri sunar.
+
+> **Doğrulanmış Veritabanı Sürümleri (`0.1.3` canlı entegrasyon testleri):**
+> - **PostgreSQL:** `PostgreSQL 19.0` (`postgres:latest`; ek olarak `postgres:16-alpine` ile de doğrulandı)
+> - **ScramDB:** `PostgreSQL 18.6 (ScramDB 1.0.0)` (`scramdb/scramdb:latest`)
+> - **SQLite:** Gömülü `rusqlite 0.32` (`clrinf-adapters/sqlite`) ve `rusqlite 0.37` (`clrinf-parsql/sqlite` / `parsql-sqlite 0.6.0`)
 
 ## CLI sorumlulukları
 

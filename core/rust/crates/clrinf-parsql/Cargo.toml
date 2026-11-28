@@ -1,0 +1,33 @@
+[package]
+name = "clrinf-parsql"
+version = "0.1.3"
+edition = "2021"
+license = "Apache-2.0"
+description = "Official parsql persistence adapters (OutboxStore, IdempotencyStore, CrudStore, error mapping) for clrinf"
+
+[features]
+default = []
+sqlite = ["dep:parsql-sqlite", "dep:rusqlite"]
+postgres = ["dep:parsql-deadpool-postgres", "dep:tokio-postgres"]
+scramdb = ["postgres", "dep:parsql-scramdb"]
+scramdb-tls = ["scramdb", "parsql-scramdb/tls"]
+
+[dependencies]
+clrinf-core = { version = "0.1.3", path = "../clrinf-core" }
+clrinf-adapters = { version = "0.1.3", path = "../clrinf-adapters", default-features = false }
+parsql-core = { version = "0.6.0", registry = "local" }
+parsql-sqlite = { version = "0.6.0", registry = "local", optional = true }
+rusqlite = { version = "0.37.0", features = ["bundled"], optional = true }
+parsql-deadpool-postgres = { version = "0.6.0", registry = "local", optional = true }
+tokio-postgres = { version = "0.7.13", optional = true }
+parsql-scramdb = { version = "0.6.0", registry = "local", default-features = false, features = ["pool"], optional = true }
+async-trait = "0.1"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+uuid = { version = "1.8", features = ["v4"] }
+
+[dev-dependencies]
+axum = "0.7"
+deadpool-postgres = "0.14"
+tokio-postgres = "0.7"
+tokio = { version = "1.38", features = ["macros", "rt-multi-thread"] }

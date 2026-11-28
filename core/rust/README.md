@@ -6,9 +6,11 @@ Generic, high-reliability infrastructure for distributed services **and** modula
 
 ## Workspace Packages and Structure
 
-- **`clrinf-core`**: Domain-neutral foundational abstractions. Has zero web framework (Axum) or database dependencies. Exposes `RequestContext`, `ErrorEnvelope`, `CloudEventEnvelope`, CQRS traits, and the `BusinessRule<T>` engine.
-- **`clrinf-adapters`**: Axum HTTP middleware, contextual error normalization, and `MemoryWorkflowStore`.
-- **`clrinf-cli`**: Language worker CLI, Syn AST architectural linter (`RUST_ARCH001`), AI business rule scaffolder, and MCP server.
+- **`clrinf-core`**: Domain-neutral foundational abstractions. Has zero web framework (Axum) or database dependencies. Exposes `RequestContext` (with `with_tenant`), `ErrorEnvelope`, `CloudEventEnvelope`, CQRS/CRUD traits (including optimistic versioning & `AfterCommitHook`), and the `BusinessRule<T>` / closure `RulePipeline<T>` engine.
+- **`clrinf-macros`**: Proc-macros (`#[derive(ClrinfCrud)]`, `#[clrinf_crud(...)]`, `#[crud_ignore]`, `#[crud_version]`) for zero-boilerplate compile-time CRUD DTOs and metadata.
+- **`clrinf-adapters`**: Axum HTTP middleware (`Strict`/`Permissive` `ContextConfig`, configurable `ErrorWireFormat`), security middlewares (`OriginAllowlist`, `auth_middleware`), `CrudRouterBuilder` (`If-Match`/`ETag` + hooks), and optional `sqlite` / `postgres` stores (`SqliteCrudStore`, `SqliteOutboxStore`, `SqliteIdempotencyStore`, `PostgresCrudStore`, `PostgresOutboxStore`, `PostgresIdempotencyStore`).
+- **`clrinf-parsql`**: Official `parsql` persistence companion crate (`sqlite`, `postgres`, `scramdb`, and `scramdb-tls` features) providing `ParsqlResultExt` error mapping, shared-transaction `Parsql*OutboxStore` (`append_in_tx`, `FOR UPDATE SKIP LOCKED`), `Parsql*IdempotencyStore`, and `Parsql*CrudStore` across SQLite, PostgreSQL, and ScramDB (`scramdb://` + branching).
+- **`clrinf-cli`**: Language worker CLI, Syn AST architectural linter (`RUST_ARCH001`), AI business rule scaffolder, CRUD ejection, and MCP server.
 - **`clrinf-generic`**: Example entry points for both modular monolith (`bin/monolith.rs`) and HTTP service (`bin/http-service.rs`).
 - **`examples/`**: Dedicated isolated business services and showcases:
   - `examples/clrinf-auth`: Standalone JWT authentication service.
@@ -102,3 +104,8 @@ docker build -t clrinf-generic .
 docker build -f examples/clrinf-kampanya/Dockerfile -t clrinf-kampanya .
 docker build -f examples/clrinf-auth/Dockerfile -t clrinf-auth .
 ```
+
+> **Verified Database Versions (`0.1.3`):**
+> - **PostgreSQL:** `PostgreSQL 19.0` (`postgres:latest`, also verified on `postgres:16-alpine`)
+> - **ScramDB:** `PostgreSQL 18.6 (ScramDB 1.0.0)` (`scramdb/scramdb:latest`)
+> - **SQLite:** Bundled via `rusqlite 0.32` (`clrinf-adapters/sqlite`) and `rusqlite 0.37` (`clrinf-parsql/sqlite` with `parsql-sqlite 0.6.0`)

@@ -1,6 +1,6 @@
 [package]
 name = "clrinf-adapters"
-version = "0.1.1"
+version = "0.1.3"
 edition = "2021"
 license = "Apache-2.0"
 description = "Axum transport and persistence adapters for clrinf-core"
@@ -8,12 +8,15 @@ description = "Axum transport and persistence adapters for clrinf-core"
 [features]
 default = []
 sqlite = ["dep:rusqlite"]
+postgres = ["dep:deadpool-postgres", "dep:tokio-postgres"]
 
 [dependencies]
 clrinf-core = { path = "../clrinf-core" }
 async-trait = "0.1"
 axum = "0.7"
 rusqlite = { version = "0.32", features = ["bundled"], optional = true }
+deadpool-postgres = { version = "0.14", optional = true }
+tokio-postgres = { version = "0.7", optional = true }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 tracing = "0.1"

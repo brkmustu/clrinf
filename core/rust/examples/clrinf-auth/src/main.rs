@@ -63,17 +63,31 @@ struct TokenResponse {
 fn app_error_response(e: AppError) -> (StatusCode, Json<Value>) {
     // AppError carries its message in each variant; extract it directly.
     let (status, code, message) = match e {
-        AppError::Unauthorized(m) => (StatusCode::UNAUTHORIZED, "UNAUTHORIZED", m),
-        AppError::Forbidden(m) => (StatusCode::FORBIDDEN, "FORBIDDEN", m),
-        AppError::BadRequest(m) => (StatusCode::BAD_REQUEST, "BAD_REQUEST", m),
-        AppError::NotFound(m) => (StatusCode::NOT_FOUND, "NOT_FOUND", m),
-        AppError::Conflict(m) => (StatusCode::CONFLICT, "CONFLICT", m),
-        AppError::Unavailable(m) => (StatusCode::SERVICE_UNAVAILABLE, "UNAVAILABLE", m),
+        AppError::Unauthorized(m) => (StatusCode::UNAUTHORIZED, "UNAUTHORIZED".into(), m),
+        AppError::Forbidden(m) => (StatusCode::FORBIDDEN, "FORBIDDEN".into(), m),
+        AppError::BadRequest(m) => (StatusCode::BAD_REQUEST, "BAD_REQUEST".into(), m),
+        AppError::NotFound(m) => (StatusCode::NOT_FOUND, "NOT_FOUND".into(), m),
+        AppError::Conflict(m) => (StatusCode::CONFLICT, "CONFLICT".into(), m),
+        AppError::PayloadTooLarge(m) => {
+            (StatusCode::PAYLOAD_TOO_LARGE, "PAYLOAD_TOO_LARGE".into(), m)
+        }
+        AppError::TooManyRequests { message, .. } => (
+            StatusCode::TOO_MANY_REQUESTS,
+            "TOO_MANY_REQUESTS".into(),
+            message,
+        ),
+        AppError::Unavailable(m) => (StatusCode::SERVICE_UNAVAILABLE, "UNAVAILABLE".into(), m),
         AppError::Internal(_) => (
             StatusCode::INTERNAL_SERVER_ERROR,
-            "INTERNAL_ERROR",
+            "INTERNAL_ERROR".into(),
             "Internal server error".into(),
         ),
+        AppError::Custom {
+            status,
+            code,
+            message,
+            ..
+        } => (status, code, message),
     };
     (
         status,

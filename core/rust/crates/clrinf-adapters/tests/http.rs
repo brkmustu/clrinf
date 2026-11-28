@@ -5,8 +5,11 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use clrinf_adapters::{context_middleware, propagate_context, AppError};
-use clrinf_core::{ErrorEnvelope, RequestContext};
+use clrinf_adapters::{
+    context_middleware, context_middleware_with, propagate_context, AppError, ContextConfig,
+    ErrorWireFormat,
+};
+use clrinf_core::{BusinessRuleViolation, ErrorEnvelope, RequestContext};
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
@@ -87,4 +90,87 @@ async fn absent_malformed_or_duplicate_tenants_are_rejected_without_default() {
         assert_eq!(value["error_code"], "INVALID_CONTEXT");
         assert_eq!(value["tenant_id"], "");
     }
+}
+
+#[tokio::test]
+async fn payload_too_large_rate_limit_and_business_rule_errors_work() {
+    let custom_format = std::sync::Arc::new(
+        |status: StatusCode,
+         code: &str,
+         msg: &str,
+         ctx: Option<&RequestContext>,
+         retryable: bool| {
+            json!({
+                "status": status.as_u16(),
+                "error": msg,
+                "code": code,
+                "tenant": ctx.map(|c| c.tenant_id.as_str()).unwrap_or(""),
+                "retryable": retryable,
+            })
+        },
+    );
+    let cfg = ContextConfig::permissive("public")
+        .with_error_format(ErrorWireFormat::Custom(custom_format));
+    let app = Router::new()
+        .route(
+            "/big",
+            get(|| async { Err::<(), _>(AppError::PayloadTooLarge("max 10mb".into())) }),
+        )
+        .route(
+            "/limit",
+            get(|| async {
+                Err::<(), _>(AppError::TooManyRequests {
+                    message: "slow down".into(),
+                    retry_after_secs: Some(30),
+                })
+            }),
+        )
+        .route(
+            "/rule",
+            get(|| async {
+                Err::<(), _>(AppError::from(BusinessRuleViolation::new(
+                    "QUOTA_EXCEEDED",
+                    "Quota exceeded",
+                )))
+            }),
+        )
+        .layer(axum::middleware::from_fn_with_state(
+            cfg,
+            context_middleware_with,
+        ));
+
+    let big = app
+        .clone()
+        .oneshot(Request::builder().uri("/big").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(big.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(big.headers()["x-tenant-id"], "public");
+
+    let limit = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/limit")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(limit.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(limit.headers()["retry-after"], "30");
+    let limit_body: Value =
+        serde_json::from_slice(&to_bytes(limit.into_body(), 4096).await.unwrap()).unwrap();
+    assert_eq!(limit_body["retryable"], true);
+    assert_eq!(limit_body["error"], "slow down");
+
+    let rule = app
+        .oneshot(Request::builder().uri("/rule").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(rule.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let rule_body: Value =
+        serde_json::from_slice(&to_bytes(rule.into_body(), 4096).await.unwrap()).unwrap();
+    assert_eq!(rule_body["code"], "QUOTA_EXCEEDED");
+    assert_eq!(rule_body["tenant"], "public");
 }

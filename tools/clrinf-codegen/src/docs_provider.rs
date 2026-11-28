@@ -159,33 +159,40 @@ const RUST_DOCS: &str = r#"# clrinf Rust Development & Architecture Guide
 
 ## 2. Idiomatic Code Patterns
 ```rust
-use clrinf_core::rules::{BusinessRule, RulePipeline};
-use clrinf_core::error::DomainError;
+use clrinf_core::rules::{RulePipeline, RuleResult};
+use clrinf_core::RequestContext;
 
-pub struct OrderMinimumAmountRule {
-    pub min_amount: f64,
-}
-
-impl BusinessRule<Order> for OrderMinimumAmountRule {
-    fn check(&self, order: &Order) -> Result<(), DomainError> {
-        if order.total_amount < self.min_amount {
-            return Err(DomainError::RuleViolation("Below minimum order amount".into()));
+// Closure-based priority rule pipeline (no boilerplate structs needed for simple checks)
+let pipeline = RulePipeline::<Order>::new()
+    .check(10, "EMPTY_NAME", |order, _ctx| !order.name.is_empty(), "Order name required")
+    .check_async(20, |order, ctx| async move {
+        if order.total < 50.0 && ctx.tenant_id == "vip" {
+            RuleResult::failed("MIN_AMOUNT_NOT_MET", "Order total must be at least 50.00")
+        } else {
+            RuleResult::success()
         }
-        Ok(())
-    }
-}
-
-// Rule Execution Pipeline
-let pipeline = RulePipeline::new()
-    .add_rule(OrderMinimumAmountRule { min_amount: 100.0 });
-pipeline.validate(&order)?;
+    });
+pipeline.evaluate(&order, &req_ctx).await?;
 ```
 
-## 3. Module Tree & Wiring
+## 3. HTTP, Security & parsql Companion Crates
+- **`clrinf-adapters` (`AppError`, `ContextConfig`, `security`, `crud`):**
+  - `AppError::PayloadTooLarge` (413), `AppError::TooManyRequests` (429 + `Retry-After`), `AppError::Custom`, and `From<BusinessRuleViolation>`.
+  - `context_middleware_with(ContextConfig::permissive("public").with_error_format(ErrorWireFormat::ErrorField))`.
+  - `origin_allowlist_middleware` (CSWSH `Origin` validation) and `auth_middleware` (Bearer/Cookie `TokenService` + tenant enrichment).
+  - `#[derive(ClrinfCrud)]` with `#[crud_version]` + `CrudRouterBuilder` (`If-Match`/`ETag` optimistic locking & `AfterCommitHook`).
+  - Optional `sqlite` & `postgres` features: `Sqlite{Crud,Outbox,Idempotency}Store` and `Postgres{Crud,Outbox,Idempotency}Store` (`FOR UPDATE SKIP LOCKED`).
+- **`clrinf-parsql` (official `parsql` companion):**
+  - `ParsqlResultExt` (`into_app_error()`, `into_crud_error()`).
+  - `feature = "sqlite"`: `ParsqlSqliteOutboxStore` (with `append_in_tx`), `ParsqlSqliteIdempotencyStore`, `ParsqlSqliteCrudStore`.
+  - `feature = "postgres"`: `ParsqlPostgresOutboxStore` (`FOR UPDATE SKIP LOCKED` + `append_in_tx`), `ParsqlPostgresIdempotencyStore`, `ParsqlPostgresCrudStore`.
+  - `feature = "scramdb"` / `"scramdb-tls"`: `ParsqlScramDbOutboxStore`, `ParsqlScramDbIdempotencyStore`, `ParsqlScramDbCrudStore` (`scramdb://` + branch-scoped `ScramDbConfig`).
+
+## 4. Module Tree & Wiring
 - Raw mode (`--mode raw`): Generates standalone rules and structs with zero external crate dependencies.
 - Wired mode (`--mode wired`): Automatically registers `pub mod <module>;` in `src/lib.rs` or `src/main.rs`.
 
-## 4. Useful clrinf Commands
+## 5. Useful clrinf Commands
 - `clrinf module adopt <crm|deals|authz|caching> --to-project ./Cargo.toml --mode raw|wired`
 - `clrinf lint --lang rust`
 "#;
