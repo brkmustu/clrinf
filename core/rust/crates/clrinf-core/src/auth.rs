@@ -47,3 +47,51 @@ pub trait TokenService: Send + Sync + 'static {
         token: &str,
     ) -> Pin<Box<dyn Future<Output = AuthResult<Claims>> + Send + '_>>;
 }
+
+/// Metadata extracted from any custom claims type so generic auth middleware can enrich
+/// [`crate::RequestContext`] or check token revocation without prescribing a fixed claim schema.
+pub trait ClaimsContext {
+    fn tenant_id(&self) -> Option<&str> {
+        None
+    }
+
+    fn token_id(&self) -> Option<&str> {
+        None
+    }
+}
+
+impl ClaimsContext for Claims {
+    fn tenant_id(&self) -> Option<&str> {
+        if self.tenant_id.is_empty() {
+            None
+        } else {
+            Some(&self.tenant_id)
+        }
+    }
+}
+
+/// Generic token verification service supporting arbitrary application claim structs.
+pub trait TypedTokenService<C: Send + Sync + 'static>: Send + Sync + 'static {
+    fn verify_claims(
+        &self,
+        token: &str,
+    ) -> Pin<Box<dyn Future<Output = AuthResult<C>> + Send + '_>>;
+}
+
+impl<T: TokenService> TypedTokenService<Claims> for T {
+    fn verify_claims(
+        &self,
+        token: &str,
+    ) -> Pin<Box<dyn Future<Output = AuthResult<Claims>> + Send + '_>> {
+        self.verify_token(token)
+    }
+}
+
+/// Optional asynchronous check verifying whether a verified token ID (for example, `jti`)
+/// has been revoked before accepting a request.
+pub trait RevocationChecker: Send + Sync + 'static {
+    fn is_revoked(
+        &self,
+        token_id: &str,
+    ) -> Pin<Box<dyn Future<Output = AuthResult<bool>> + Send + '_>>;
+}

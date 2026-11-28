@@ -35,11 +35,16 @@ pub enum AppError {
 
 impl From<BusinessRuleViolation> for AppError {
     fn from(value: BusinessRuleViolation) -> Self {
+        let status = value
+            .status_hint
+            .and_then(|s| StatusCode::from_u16(s).ok())
+            .unwrap_or(StatusCode::UNPROCESSABLE_ENTITY);
         Self::Custom {
-            status: StatusCode::UNPROCESSABLE_ENTITY,
+            status,
             code: value.error_code,
             message: value.message,
-            retryable: false,
+            retryable: status == StatusCode::SERVICE_UNAVAILABLE
+                || status == StatusCode::TOO_MANY_REQUESTS,
         }
     }
 }
@@ -52,6 +57,46 @@ impl AppError {
             message: message.into(),
             retryable: status == StatusCode::SERVICE_UNAVAILABLE
                 || status == StatusCode::TOO_MANY_REQUESTS,
+        }
+    }
+
+    pub fn unauthorized_code(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self::custom(StatusCode::UNAUTHORIZED, code, message)
+    }
+
+    pub fn forbidden_code(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self::custom(StatusCode::FORBIDDEN, code, message)
+    }
+
+    pub fn bad_request_code(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self::custom(StatusCode::BAD_REQUEST, code, message)
+    }
+
+    pub fn not_found_code(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self::custom(StatusCode::NOT_FOUND, code, message)
+    }
+
+    pub fn conflict_code(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self::custom(StatusCode::CONFLICT, code, message)
+    }
+
+    pub fn unavailable_code(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self::custom(StatusCode::SERVICE_UNAVAILABLE, code, message)
+    }
+
+    /// Returns the HTTP [`StatusCode`] mapped by this error.
+    pub fn status(&self) -> StatusCode {
+        match self {
+            Self::Unauthorized(_) => StatusCode::UNAUTHORIZED,
+            Self::Forbidden(_) => StatusCode::FORBIDDEN,
+            Self::BadRequest(_) => StatusCode::BAD_REQUEST,
+            Self::NotFound(_) => StatusCode::NOT_FOUND,
+            Self::Conflict(_) => StatusCode::CONFLICT,
+            Self::PayloadTooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
+            Self::TooManyRequests { .. } => StatusCode::TOO_MANY_REQUESTS,
+            Self::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
+            Self::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
+            Self::Custom { status, .. } => *status,
         }
     }
 
@@ -148,6 +193,8 @@ pub enum ErrorWireFormat {
     Canonical,
     /// Compact envelope (`{ "error": message, "code": error_code }`).
     ErrorField,
+    /// Compact `error` envelope enriched with trace/context fields (`error`, `code`, `correlation_id`, `tenant_id`, `retryable`).
+    ErrorFieldWithContext,
     /// Caller-provided formatter producing any JSON payload.
     Custom(CustomErrorFormatter),
 }
@@ -157,9 +204,21 @@ impl fmt::Debug for ErrorWireFormat {
         match self {
             Self::Canonical => f.write_str("Canonical"),
             Self::ErrorField => f.write_str("ErrorField"),
+            Self::ErrorFieldWithContext => f.write_str("ErrorFieldWithContext"),
             Self::Custom(_) => f.write_str("Custom(..)"),
         }
     }
+}
+
+/// Marker extension instructing [`context_middleware_with`] to preserve an explicit
+/// error/status JSON body (for example, structured `/health` `503` readiness payloads).
+#[derive(Clone, Copy, Debug)]
+pub struct PreserveErrorBody;
+
+/// Attaches [`PreserveErrorBody`] to a response so middleware passes its body through intact.
+pub fn preserve_error_body(mut response: Response) -> Response {
+    response.extensions_mut().insert(PreserveErrorBody);
+    response
 }
 
 /// Request context extraction mode used by [`context_middleware_with`].
@@ -179,6 +238,7 @@ pub struct ContextConfig {
     pub mode: ContextMode,
     pub error_format: ErrorWireFormat,
     pub propagate_headers: bool,
+    pub passthrough_json_errors: bool,
 }
 
 impl Default for ContextConfig {
@@ -187,6 +247,7 @@ impl Default for ContextConfig {
             mode: ContextMode::Strict,
             error_format: ErrorWireFormat::Canonical,
             propagate_headers: true,
+            passthrough_json_errors: false,
         }
     }
 }
@@ -212,6 +273,13 @@ impl ContextConfig {
 
     pub fn with_propagate_headers(mut self, enabled: bool) -> Self {
         self.propagate_headers = enabled;
+        self
+    }
+
+    /// When enabled, preserves non-`AppError` `4xx`/`5xx` JSON responses instead of wrapping
+    /// them into the generic HTTP error envelope (useful for custom `/health` payloads).
+    pub fn with_passthrough_json_errors(mut self, enabled: bool) -> Self {
+        self.passthrough_json_errors = enabled;
         self
     }
 }
@@ -261,6 +329,18 @@ fn error_response_with(
             let payload = json!({
                 "error": message,
                 "code": code,
+            });
+            (status, Json(payload)).into_response()
+        }
+        ErrorWireFormat::ErrorFieldWithContext => {
+            let payload = json!({
+                "error": message,
+                "code": code,
+                "correlation_id": context
+                    .map(|c| c.correlation_id.as_str())
+                    .unwrap_or(""),
+                "tenant_id": context.map(|c| c.tenant_id.as_str()).unwrap_or(""),
+                "retryable": retryable,
             });
             (status, Json(payload)).into_response()
         }
@@ -374,24 +454,36 @@ pub async fn context_middleware_with(
             &config.error_format,
         );
     } else if response.status().is_client_error() || response.status().is_server_error() {
-        let status = response.status();
-        // Extractor, routing and other framework rejections must use the wire contract too.
-        let retryable =
-            status == StatusCode::SERVICE_UNAVAILABLE || status == StatusCode::TOO_MANY_REQUESTS;
-        response = error_response_with(
-            status,
-            status
-                .canonical_reason()
-                .unwrap_or("HTTP_ERROR")
-                .to_ascii_uppercase()
-                .replace(' ', "_")
-                .as_str(),
-            status.canonical_reason().unwrap_or("HTTP error").into(),
-            Some(&final_context),
-            retryable,
-            None,
-            &config.error_format,
-        );
+        let should_preserve = response
+            .extensions_mut()
+            .remove::<PreserveErrorBody>()
+            .is_some()
+            || (config.passthrough_json_errors
+                && response
+                    .headers()
+                    .get(axum::http::header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|ct| ct.contains("application/json")));
+        if !should_preserve {
+            let status = response.status();
+            // Extractor, routing and other framework rejections must use the wire contract too.
+            let retryable = status == StatusCode::SERVICE_UNAVAILABLE
+                || status == StatusCode::TOO_MANY_REQUESTS;
+            response = error_response_with(
+                status,
+                status
+                    .canonical_reason()
+                    .unwrap_or("HTTP_ERROR")
+                    .to_ascii_uppercase()
+                    .replace(' ', "_")
+                    .as_str(),
+                status.canonical_reason().unwrap_or("HTTP error").into(),
+                Some(&final_context),
+                retryable,
+                None,
+                &config.error_format,
+            );
+        }
     }
     if config.propagate_headers {
         if let Err(error) = propagate_context(response.headers_mut(), &final_context) {

@@ -8,17 +8,20 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Added
-- **Rust HTTP & Security Ergonomics (`clrinf-adapters` / `clrinf-core` `0.1.3`):**
-  - Expanded `AppError` with `PayloadTooLarge` (`413`), `TooManyRequests` (`429` with `Retry-After` header), `Custom`, and `From<BusinessRuleViolation>` (`422 Unprocessable Entity`), plus configurable `ErrorWireFormat` (`Canonical`, `ErrorField`, `Custom`)
+- **Rust HTTP, Security, Health & Error Ergonomics (`clrinf-adapters` / `clrinf-core` `0.1.3`):**
+  - Expanded `AppError` with `status()`, coded constructors (`unauthorized_code`, `forbidden_code`, `bad_request_code`, `not_found_code`, `conflict_code`, `unavailable_code`), `PayloadTooLarge` (`413`), `TooManyRequests` (`429` with `Retry-After` header), `Custom`, and `From<BusinessRuleViolation>` (`status_hint`-aware, defaulting to `422 Unprocessable Entity`), plus configurable `ErrorWireFormat` (`Canonical`, `ErrorField`, `ErrorFieldWithContext`, `Custom`), `PreserveErrorBody` (`preserve_error_body`), and `ContextConfig::passthrough_json_errors`
   - Configurable `context_middleware_with` via `ContextConfig` and `ContextMode::{Strict, Permissive { default_tenant }}` and `RequestContext::with_tenant` for public/authenticated API boundaries
-  - Added `clrinf_adapters::security` with `OriginAllowlist` / `origin_allowlist_middleware` (CSWSH protection), `extract_bearer_or_cookie`, and `AuthConfig` / `auth_middleware` (Bearer & Cookie verification with `TokenService` and tenant context enrichment)
-  - Added closure-based `RulePipeline::check`, `check_result`, and `check_async` (plus `CrudRuleRunner::check_before_*`) to eliminate per-rule struct boilerplate
-  - Added `SqliteOutboxStore` and `SqliteIdempotencyStore` under `clrinf-adapters --features sqlite`
+  - Added `clrinf_adapters::security` with `OriginAllowlist` (normalized trailing `/`), `MissingOriginPolicy` (`Deny`, `AllowAll`, `AllowOnlyWithBearerAndNoCookie`), `origin_allowlist_middleware` (CSWSH protection), UTF-8-safe `extract_bearer_token` / `extract_bearer_or_cookie`, and `AuthConfig` / `TypedAuthConfig` (`ClaimsContext` + optional `RevocationChecker` returning `401 TOKEN_REVOKED`)
+  - Added `clrinf_core::replay::ReplayGuard` and `clrinf_core::health::{HealthProbe, HealthState, ProbeReport}` plus `clrinf_adapters::health::{health_router, health_router_at, HealthSummary}`
+  - Added closure-based `RulePipeline::check`, `check_with_status`, `check_result`, and `check_async` (plus `CrudRuleRunner::check_before_*`)
+  - Upgraded `clrinf-adapters --features sqlite` to `rusqlite 0.37` (matching `parsql-sqlite 0.6.0`), adding `SqliteOutboxStore` and `SqliteIdempotencyStore`
   - Added `PostgresCrudStore`, `PostgresOutboxStore`, and `PostgresIdempotencyStore` under `clrinf-adapters --features postgres` (`FOR UPDATE SKIP LOCKED` + `append_in_tx` + `FOR UPDATE` optimistic concurrency)
   - Added `#[crud_version]` in `clrinf-macros`, `CrudEntity::version` / `set_version`, `If-Match`/`ETag` optimistic locking, `CrudRouterBuilder`, and `AfterCommitHook` / `CrudHookRunner`
 - **Official `parsql` Companion (`clrinf-parsql` `0.1.3`):**
-  - `ParsqlResultExt` (`into_app_error`, `into_crud_error`), `ParsqlSqlite{Outbox,Idempotency,Crud}Store`, `ParsqlPostgres{Outbox,Idempotency,Crud}Store` (`LIMIT ... FOR UPDATE SKIP LOCKED` + `append_in_tx`), and `ParsqlScramDb{Outbox,Idempotency,Crud}Store` (`scramdb` / `scramdb-tls` features with `scramdb://` & branching support)
-  - Live persistence integration suites verified against **PostgreSQL 19.0** (`postgres:latest`, also tested on `postgres:16-alpine`), **PostgreSQL 18.6 / ScramDB 1.0.0** (`scramdb/scramdb:latest`), and bundled **SQLite** (`rusqlite 0.32` / `0.37`)
+  - Safe `parsql_to_app_error` (hides raw DB errors via `tracing::error!`), `parsql_to_app_error_detailed`, `ParsqlResultExt`, `ParsqlErrorMapper`, and `parsql_to_crud_error`
+  - `ParsqlSqlite{Outbox,Idempotency,Crud}Store` with both sync `Connection` and non-blocking `AsyncSqlitePool` (`from_async_pool`), plus `ParsqlPostgres{Outbox,Idempotency,Crud}Store` (`LIMIT ... FOR UPDATE SKIP LOCKED` + `append_in_tx`), and `ParsqlScramDb{Outbox,Idempotency,Crud}Store` (`scramdb` / `scramdb-tls` features with `scramdb://` & branching support)
+  - `Parsql{Sqlite,Postgres,ScramDb}ReplayGuard` + `ScopedRevocationChecker` (JWT revocation / nonce replay protection), `SqliteUnitOfWork` / `run_sqlite_uow` / `PgUnitOfWork`, and `AsyncSqliteProbe` / `PgPoolProbe` / `ScramDbProbe`
+  - Live persistence integration suites verified against **PostgreSQL 19.0** (`postgres:latest`, also tested on `postgres:16-alpine`), **PostgreSQL 18.6 / ScramDB 1.0.0** (`scramdb/scramdb:latest`), and bundled **SQLite** (`rusqlite 0.37`)
 
 ## [0.1.1] - 2026-11-27
 

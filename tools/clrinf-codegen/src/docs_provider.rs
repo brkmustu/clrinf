@@ -175,18 +175,19 @@ let pipeline = RulePipeline::<Order>::new()
 pipeline.evaluate(&order, &req_ctx).await?;
 ```
 
-## 3. HTTP, Security & parsql Companion Crates
-- **`clrinf-adapters` (`AppError`, `ContextConfig`, `security`, `crud`):**
-  - `AppError::PayloadTooLarge` (413), `AppError::TooManyRequests` (429 + `Retry-After`), `AppError::Custom`, and `From<BusinessRuleViolation>`.
-  - `context_middleware_with(ContextConfig::permissive("public").with_error_format(ErrorWireFormat::ErrorField))`.
-  - `origin_allowlist_middleware` (CSWSH `Origin` validation) and `auth_middleware` (Bearer/Cookie `TokenService` + tenant enrichment).
+## 3. HTTP, Security, Health & parsql Companion Crates
+- **`clrinf-adapters` (`AppError`, `ContextConfig`, `security`, `health`, `crud`):**
+  - `AppError::{PayloadTooLarge, TooManyRequests, Custom}`, coded constructors (`unauthorized_code`, `conflict_code`, ...), `From<BusinessRuleViolation>` honoring `status_hint`.
+  - `context_middleware_with(ContextConfig::permissive("public").with_error_format(ErrorWireFormat::ErrorFieldWithContext).with_passthrough_json_errors(true))` + `PreserveErrorBody` (`preserve_error_body`).
+  - `origin_allowlist_middleware` (CSWSH `Origin` validation + `MissingOriginPolicy`) and `auth_middleware` / `typed_auth_middleware` (`TypedAuthConfig`, `ClaimsContext`, optional `RevocationChecker`).
+  - `health_router` / `health_router_at` aggregating `HealthProbe` checks into `/health` & `/ready`.
   - `#[derive(ClrinfCrud)]` with `#[crud_version]` + `CrudRouterBuilder` (`If-Match`/`ETag` optimistic locking & `AfterCommitHook`).
-  - Optional `sqlite` & `postgres` features: `Sqlite{Crud,Outbox,Idempotency}Store` and `Postgres{Crud,Outbox,Idempotency}Store` (`FOR UPDATE SKIP LOCKED`).
+  - Optional `sqlite` (`rusqlite 0.37`) & `postgres` features: `Sqlite{Crud,Outbox,Idempotency}Store` and `Postgres{Crud,Outbox,Idempotency}Store`.
 - **`clrinf-parsql` (official `parsql` companion):**
-  - `ParsqlResultExt` (`into_app_error()`, `into_crud_error()`).
-  - `feature = "sqlite"`: `ParsqlSqliteOutboxStore` (with `append_in_tx`), `ParsqlSqliteIdempotencyStore`, `ParsqlSqliteCrudStore`.
-  - `feature = "postgres"`: `ParsqlPostgresOutboxStore` (`FOR UPDATE SKIP LOCKED` + `append_in_tx`), `ParsqlPostgresIdempotencyStore`, `ParsqlPostgresCrudStore`.
-  - `feature = "scramdb"` / `"scramdb-tls"`: `ParsqlScramDbOutboxStore`, `ParsqlScramDbIdempotencyStore`, `ParsqlScramDbCrudStore` (`scramdb://` + branch-scoped `ScramDbConfig`).
+  - Safe `ParsqlResultExt` / `ParsqlErrorMapper` (logs raw DB details server-side, returns clean `AppError` with domain overrides).
+  - `feature = "sqlite"`: sync `Connection` & non-blocking `AsyncSqlitePool` (`from_async_pool`) for `ParsqlSqlite{Outbox,Idempotency,Crud}Store`, `ParsqlSqliteReplayGuard`, `SqliteUnitOfWork`/`run_sqlite_uow`, `AsyncSqliteProbe`.
+  - `feature = "postgres"`: `ParsqlPostgres{Outbox,Idempotency,Crud}Store`, `ParsqlPostgresReplayGuard`, `PgUnitOfWork`, `PgPoolProbe`.
+  - `feature = "scramdb"` / `"scramdb-tls"`: `ParsqlScramDb{Outbox,Idempotency,Crud}Store`, `ParsqlScramDbReplayGuard`, `PgUnitOfWork`, `ScramDbProbe`, plus `ScopedRevocationChecker`.
 
 ## 4. Module Tree & Wiring
 - Raw mode (`--mode raw`): Generates standalone rules and structs with zero external crate dependencies.

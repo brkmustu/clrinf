@@ -1,4 +1,5 @@
 pub mod crud;
+pub mod health;
 pub mod http;
 pub mod memory;
 #[cfg(feature = "postgres")]
@@ -16,9 +17,10 @@ pub mod sqlite_idempotency;
 pub mod sqlite_outbox;
 
 pub use crud::{crud_router, CrudRouterBuilder, CrudState, InMemoryCrudStore};
+pub use health::{health_router, health_router_at, HealthSummary};
 pub use http::{
-    context_middleware, context_middleware_with, propagate_context, AppError, ContextConfig,
-    ContextMode, CustomErrorFormatter, ErrorWireFormat,
+    context_middleware, context_middleware_with, preserve_error_body, propagate_context, AppError,
+    ContextConfig, ContextMode, CustomErrorFormatter, ErrorWireFormat, PreserveErrorBody,
 };
 pub use memory::MemoryWorkflowStore;
 #[cfg(feature = "postgres")]
@@ -29,7 +31,8 @@ pub use postgres_idempotency::PostgresIdempotencyStore;
 pub use postgres_outbox::PostgresOutboxStore;
 pub use security::{
     auth_middleware, extract_bearer_or_cookie, extract_bearer_token, extract_cookie_token,
-    origin_allowlist_middleware, AuthConfig, OriginAllowlist,
+    origin_allowlist_middleware, typed_auth_middleware, AuthConfig, MissingOriginPolicy,
+    OriginAllowlist, TypedAuthConfig,
 };
 #[cfg(feature = "sqlite")]
 pub use sqlite_crud::SqliteCrudStore;

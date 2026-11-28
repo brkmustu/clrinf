@@ -14,7 +14,7 @@ postgres = ["dep:deadpool-postgres", "dep:tokio-postgres"]
 clrinf-core = { path = "../clrinf-core" }
 async-trait = "0.1"
 axum = "0.7"
-rusqlite = { version = "0.32", features = ["bundled"], optional = true }
+rusqlite = { version = "0.37.0", features = ["bundled"], optional = true }
 deadpool-postgres = { version = "0.14", optional = true }
 tokio-postgres = { version = "0.7", optional = true }
 serde = { version = "1.0", features = ["derive"] }

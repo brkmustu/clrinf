@@ -8,6 +8,7 @@ pub struct RuleResult {
     pub is_success: bool,
     pub error_code: Option<String>,
     pub message: Option<String>,
+    pub status_hint: Option<u16>,
 }
 
 impl RuleResult {
@@ -17,6 +18,7 @@ impl RuleResult {
             is_success: true,
             error_code: None,
             message: None,
+            status_hint: None,
         }
     }
 
@@ -26,7 +28,28 @@ impl RuleResult {
             is_success: false,
             error_code: Some(code.into()),
             message: Some(message.into()),
+            status_hint: None,
         }
+    }
+
+    /// Constructs a failed evaluation result with an HTTP status hint (for example 400, 403, 409).
+    pub fn failed_with_status(
+        status: u16,
+        code: impl Into<String>,
+        message: impl Into<String>,
+    ) -> Self {
+        Self {
+            is_success: false,
+            error_code: Some(code.into()),
+            message: Some(message.into()),
+            status_hint: Some(status),
+        }
+    }
+
+    /// Attaches an HTTP status hint to a failed result.
+    pub fn with_status(mut self, status: u16) -> Self {
+        self.status_hint = Some(status);
+        self
     }
 }
 
@@ -35,6 +58,7 @@ impl RuleResult {
 pub struct BusinessRuleViolation {
     pub error_code: String,
     pub message: String,
+    pub status_hint: Option<u16>,
 }
 
 impl BusinessRuleViolation {
@@ -42,7 +66,14 @@ impl BusinessRuleViolation {
         Self {
             error_code: code.into(),
             message: message.into(),
+            status_hint: None,
         }
+    }
+
+    /// Attaches a suggested HTTP status code (mapped by `clrinf-adapters::AppError`).
+    pub fn with_status(mut self, status: u16) -> Self {
+        self.status_hint = Some(status);
+        self
     }
 
     /// Converts the violation into a canonical, transport-independent ErrorEnvelope.
@@ -116,6 +147,26 @@ impl<TContext: Send + Sync> RulePipeline<TContext> {
         })
     }
 
+    /// Adds a synchronous predicate-based rule carrying an explicit HTTP status hint.
+    pub fn check_with_status(
+        self,
+        priority: i32,
+        status: u16,
+        code: impl Into<String>,
+        predicate: impl Fn(&TContext, &RequestContext) -> bool + Send + Sync + 'static,
+        message: impl Into<String>,
+    ) -> Self {
+        let code = code.into();
+        let message = message.into();
+        self.check_result(priority, move |ctx, req_ctx| {
+            if predicate(ctx, req_ctx) {
+                Ok(())
+            } else {
+                Err(BusinessRuleViolation::new(code.clone(), message.clone()).with_status(status))
+            }
+        })
+    }
+
     /// Adds a synchronous closure rule returning `Result<(), BusinessRuleViolation>`.
     pub fn check_result(
         self,
@@ -147,7 +198,12 @@ impl<TContext: Send + Sync> RulePipeline<TContext> {
             ) -> RuleResult {
                 match (self.check)(context, request_context) {
                     Ok(()) => RuleResult::success(),
-                    Err(v) => RuleResult::failed(v.error_code, v.message),
+                    Err(v) => RuleResult {
+                        is_success: false,
+                        error_code: Some(v.error_code),
+                        message: Some(v.message),
+                        status_hint: v.status_hint,
+                    },
                 }
             }
         }
@@ -203,6 +259,7 @@ impl<TContext: Send + Sync> RulePipeline<TContext> {
                     message: result
                         .message
                         .unwrap_or_else(|| "A business rule violation occurred.".into()),
+                    status_hint: result.status_hint,
                 });
             }
         }
@@ -260,5 +317,24 @@ mod tests {
             )
             .await
             .unwrap();
+
+        let status_pipe = RulePipeline::<SampleInput>::new().check_with_status(
+            1,
+            409,
+            "ALREADY_TAKEN",
+            |input, _| input.name != "taken",
+            "Name is already taken",
+        );
+        let err3 = status_pipe
+            .evaluate(
+                &SampleInput {
+                    name: "taken".into(),
+                },
+                &req_ctx,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err3.error_code, "ALREADY_TAKEN");
+        assert_eq!(err3.status_hint, Some(409));
     }
 }

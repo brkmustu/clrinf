@@ -416,11 +416,15 @@ impl<T: Send + Sync> CrudHookRunner<T> {
 }
 
 fn to_violation(res: RuleResult) -> BusinessRuleViolation {
-    BusinessRuleViolation::new(
+    let violation = BusinessRuleViolation::new(
         res.error_code.unwrap_or_else(|| "RULE_VIOLATION".into()),
         res.message
             .unwrap_or_else(|| "A business rule violation occurred.".into()),
-    )
+    );
+    match res.status_hint {
+        Some(status) => violation.with_status(status),
+        None => violation,
+    }
 }
 
 #[cfg(test)]

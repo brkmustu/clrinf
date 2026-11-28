@@ -47,10 +47,19 @@ impl CrudEntity for Record {
 #[tokio::test]
 #[ignore = "requires live PostgreSQL instance (set CLRINF_POSTGRES_URL)"]
 async fn live_parsql_postgres_stores_roundtrip() {
+    use clrinf_core::{
+        auth::RevocationChecker,
+        health::{HealthProbe, HealthState},
+        replay::ReplayGuard,
+        RequestContext,
+    };
     use clrinf_parsql::{
         ParsqlPostgresCrudStore, ParsqlPostgresIdempotencyStore, ParsqlPostgresOutboxStore,
+        ParsqlPostgresReplayGuard, PgPoolProbe, PgUnitOfWork, ScopedRevocationChecker,
     };
     use deadpool_postgres::{Manager, ManagerConfig, Pool, RecyclingMethod};
+    use std::sync::Arc;
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     let url = std::env::var("CLRINF_POSTGRES_URL")
         .unwrap_or_else(|_| "postgres://postgres:postgres@127.0.0.1:25432/clrinf_test".into());
@@ -70,7 +79,8 @@ async fn live_parsql_postgres_stores_roundtrip() {
             .batch_execute(
                 "DROP TABLE IF EXISTS parsql_live_records;
                  DROP TABLE IF EXISTS parsql_live_outbox;
-                 DROP TABLE IF EXISTS parsql_live_idem;",
+                 DROP TABLE IF EXISTS parsql_live_idem;
+                 DROP TABLE IF EXISTS parsql_live_replay;",
             )
             .await
             .unwrap();
@@ -156,7 +166,7 @@ async fn live_parsql_postgres_stores_roundtrip() {
         .await
         .unwrap();
 
-    let idem = ParsqlPostgresIdempotencyStore::new(pool, "parsql_live_idem")
+    let idem = ParsqlPostgresIdempotencyStore::new(pool.clone(), "parsql_live_idem")
         .unwrap()
         .with_ttl_ms(60_000);
     idem.ensure_schema().await.unwrap();
@@ -175,15 +185,93 @@ async fn live_parsql_postgres_stores_roundtrip() {
         idem.claim(&key).await.unwrap(),
         IdempotencyClaim::Completed { .. }
     ));
+
+    // PgUnitOfWork rollback + commit with RequestContext metadata
+    let pg_ctx = RequestContext::new("t1", "corr-pg-uow", "caus-pg-uow").unwrap();
+    {
+        let mut client = pool.get().await.unwrap();
+        let uow = PgUnitOfWork::begin(&mut client, &pg_ctx, "parsql_live_outbox")
+            .await
+            .unwrap();
+        uow.publish_event("pg-uow-rb", "TestEvent", json!({"phase": "rb"}))
+            .await
+            .unwrap();
+        uow.rollback().await.unwrap();
+    }
+    {
+        let mut client = pool.get().await.unwrap();
+        let uow = PgUnitOfWork::begin(&mut client, &pg_ctx, "parsql_live_outbox")
+            .await
+            .unwrap();
+        uow.publish_event("pg-uow-ok", "TestEvent", json!({"phase": "ok"}))
+            .await
+            .unwrap();
+        uow.commit().await.unwrap();
+    }
+    let uow_claimed = outbox.claim(10, 5_000).await.unwrap();
+    assert_eq!(uow_claimed.len(), 1);
+    assert_eq!(uow_claimed[0].event["event_id"], "pg-uow-ok");
+    assert_eq!(uow_claimed[0].event["correlation_id"], "corr-pg-uow");
+    assert_eq!(uow_claimed[0].event["causation_id"], "caus-pg-uow");
+    outbox
+        .acknowledge("t1", "pg-uow-ok", &uow_claimed[0].token)
+        .await
+        .unwrap();
+
+    // ParsqlPostgresReplayGuard + ScopedRevocationChecker + PgPoolProbe
+    let pg_replay =
+        Arc::new(ParsqlPostgresReplayGuard::new(pool.clone(), "parsql_live_replay").unwrap());
+    pg_replay.ensure_schema().await.unwrap();
+    assert!(pg_replay
+        .claim_once("nonce", "n-pg-1", 60_000)
+        .await
+        .unwrap());
+    assert!(!pg_replay
+        .claim_once("nonce", "n-pg-1", 60_000)
+        .await
+        .unwrap());
+
+    let now_ms = i64::try_from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis(),
+    )
+    .unwrap();
+    pg_replay
+        .revoke("jwt_revocations", "jti-pg-1", now_ms + 60_000)
+        .await
+        .unwrap();
+    let pg_checker = ScopedRevocationChecker::new(Arc::clone(&pg_replay), "jwt_revocations");
+    assert!(pg_checker.is_revoked("jti-pg-1").await.unwrap());
+    assert!(!pg_checker.is_revoked("jti-pg-unknown").await.unwrap());
+    pg_replay
+        .revoke("jwt_revocations", "jti-pg-expired", now_ms - 10)
+        .await
+        .unwrap();
+    assert!(pg_replay.purge_expired().await.unwrap() >= 1);
+
+    let pg_probe = PgPoolProbe::new("postgres", pool);
+    let pg_report = pg_probe.check().await;
+    assert_eq!(pg_report.state, HealthState::Healthy);
 }
 
 #[cfg(feature = "scramdb")]
 #[tokio::test]
 #[ignore = "requires live ScramDB instance (set CLRINF_SCRAMDB_URL)"]
 async fn live_parsql_scramdb_stores_roundtrip() {
+    use clrinf_core::{
+        auth::RevocationChecker,
+        health::{HealthProbe, HealthState},
+        replay::ReplayGuard,
+        RequestContext,
+    };
     use clrinf_parsql::{
         ParsqlScramDbCrudStore, ParsqlScramDbIdempotencyStore, ParsqlScramDbOutboxStore,
+        ParsqlScramDbReplayGuard, PgUnitOfWork, ScopedRevocationChecker, ScramDbProbe,
     };
+    use std::sync::Arc;
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     let url = std::env::var("CLRINF_SCRAMDB_URL")
         .unwrap_or_else(|_| "scramdb://scramdb@127.0.0.1:25433/scramdb?sslmode=disable".into());
@@ -200,7 +288,8 @@ async fn live_parsql_scramdb_stores_roundtrip() {
             .batch_execute(
                 "DROP TABLE IF EXISTS scram_live_records;
                  DROP TABLE IF EXISTS scram_live_outbox;
-                 DROP TABLE IF EXISTS scram_live_idem;",
+                 DROP TABLE IF EXISTS scram_live_idem;
+                 DROP TABLE IF EXISTS scram_live_replay;",
             )
             .await
             .unwrap();
@@ -355,4 +444,72 @@ async fn live_parsql_scramdb_stores_roundtrip() {
     short.complete(&exp, &etok, json!({"v": 1})).await.unwrap();
     tokio::time::sleep(Duration::from_millis(25)).await;
     assert!(short.purge_expired().await.unwrap() >= 1);
+
+    // 4. ScramDB PgUnitOfWork rollback + commit
+    let scram_ctx = RequestContext::new("tenant-s", "corr-scram-uow", "caus-scram-uow").unwrap();
+    {
+        let mut client = crud.pool().get().await.unwrap();
+        let uow = PgUnitOfWork::begin(&mut client, &scram_ctx, "scram_live_outbox")
+            .await
+            .unwrap();
+        uow.publish_event("scram-uow-rb", "ScramEvent", json!({"phase": "rb"}))
+            .await
+            .unwrap();
+        uow.rollback().await.unwrap();
+    }
+    {
+        let mut client = crud.pool().get().await.unwrap();
+        let uow = PgUnitOfWork::begin(&mut client, &scram_ctx, "scram_live_outbox")
+            .await
+            .unwrap();
+        uow.publish_event("scram-uow-ok", "ScramEvent", json!({"phase": "ok"}))
+            .await
+            .unwrap();
+        uow.commit().await.unwrap();
+    }
+    let uow_claimed = outbox.claim(10, 5_000).await.unwrap();
+    assert_eq!(uow_claimed.len(), 1);
+    assert_eq!(uow_claimed[0].event["event_id"], "scram-uow-ok");
+    assert_eq!(uow_claimed[0].event["correlation_id"], "corr-scram-uow");
+    outbox
+        .acknowledge("tenant-s", "scram-uow-ok", &uow_claimed[0].token)
+        .await
+        .unwrap();
+
+    // 5. ScramDB ReplayGuard + ScopedRevocationChecker + ScramDbProbe
+    let scram_replay =
+        Arc::new(ParsqlScramDbReplayGuard::from_url(&url, "scram_live_replay").unwrap());
+    scram_replay.ensure_schema().await.unwrap();
+    assert!(scram_replay
+        .claim_once("nonce", "n-scram-1", 60_000)
+        .await
+        .unwrap());
+    assert!(!scram_replay
+        .claim_once("nonce", "n-scram-1", 60_000)
+        .await
+        .unwrap());
+
+    let now_ms = i64::try_from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis(),
+    )
+    .unwrap();
+    scram_replay
+        .revoke("jwt_revocations", "jti-scram-1", now_ms + 60_000)
+        .await
+        .unwrap();
+    let scram_checker = ScopedRevocationChecker::new(Arc::clone(&scram_replay), "jwt_revocations");
+    assert!(scram_checker.is_revoked("jti-scram-1").await.unwrap());
+    assert!(!scram_checker.is_revoked("jti-scram-unknown").await.unwrap());
+    scram_replay
+        .revoke("jwt_revocations", "jti-scram-expired", now_ms - 10)
+        .await
+        .unwrap();
+    assert!(scram_replay.purge_expired().await.unwrap() >= 1);
+
+    let scram_probe = ScramDbProbe::from_url("scramdb", &url).unwrap();
+    let scram_report = scram_probe.check().await;
+    assert_eq!(scram_report.state, HealthState::Healthy);
 }

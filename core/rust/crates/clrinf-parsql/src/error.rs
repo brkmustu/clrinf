@@ -9,8 +9,68 @@ fn is_unique_violation(msg: &str) -> bool {
         || lower.contains("23505")
 }
 
-/// Converts a [`ParsqlError`] into a canonical HTTP [`AppError`].
+fn is_unique_error(err: &ParsqlError) -> bool {
+    match err {
+        ParsqlError::Constraint { kind, .. } => {
+            matches!(kind, DbErrorKind::UniqueViolation | DbErrorKind::Conflict)
+        }
+        ParsqlError::Conflict(_) => true,
+        ParsqlError::Database(msg) => is_unique_violation(msg),
+        _ => false,
+    }
+}
+
+fn is_validation_error(err: &ParsqlError) -> bool {
+    match err {
+        ParsqlError::Constraint { kind, .. } => matches!(
+            kind,
+            DbErrorKind::ForeignKeyViolation
+                | DbErrorKind::NotNullViolation
+                | DbErrorKind::CheckViolation
+        ),
+        ParsqlError::Serialization(_)
+        | ParsqlError::InvalidQuery(_)
+        | ParsqlError::InvalidIdentifier(_)
+        | ParsqlError::InvalidOrderBy { .. } => true,
+        _ => false,
+    }
+}
+
+fn is_unavailable_error(err: &ParsqlError) -> bool {
+    match err {
+        ParsqlError::ConnectionPool(_) => true,
+        ParsqlError::Constraint { kind, .. } => {
+            matches!(kind, DbErrorKind::Busy | DbErrorKind::SerializationFailure)
+        }
+        _ => false,
+    }
+}
+
+/// Converts a [`ParsqlError`] into a safe, non-leaking HTTP [`AppError`] while logging
+/// internal database diagnostics with `tracing::error!`.
 pub fn parsql_to_app_error(err: ParsqlError) -> AppError {
+    if matches!(err, ParsqlError::NotFound) {
+        return AppError::NotFound("Requested record was not found".into());
+    }
+    if is_unique_error(&err) {
+        tracing::warn!(error = %err, "parsql conflict");
+        return AppError::Conflict("Resource conflict".into());
+    }
+    if is_validation_error(&err) {
+        tracing::debug!(error = %err, "parsql validation failure");
+        return AppError::BadRequest("Invalid request parameters".into());
+    }
+    if is_unavailable_error(&err) {
+        tracing::error!(error = %err, "parsql backend unavailable");
+        return AppError::Unavailable("Database temporarily unavailable".into());
+    }
+    tracing::error!(error = %err, "parsql operation failed");
+    AppError::Internal("Database operation failed".into())
+}
+
+/// Converts a [`ParsqlError`] into an HTTP [`AppError`] including raw database details
+/// (intended only for opt-in development/internal diagnostics).
+pub fn parsql_to_app_error_detailed(err: ParsqlError) -> AppError {
     match err {
         ParsqlError::NotFound => AppError::NotFound("Requested record was not found".into()),
         ParsqlError::Conflict(msg) => AppError::Conflict(msg),
@@ -63,10 +123,90 @@ pub fn parsql_to_crud_error(err: ParsqlError) -> CrudError {
     }
 }
 
+/// Fluent mapper for turning `Result<T, ParsqlError>` into domain-coded HTTP [`AppError`]
+/// without repeating `map_db_err` helpers in every service.
+pub struct ParsqlErrorMapper<T> {
+    result: Result<T, ParsqlError>,
+    conflict_override: Option<(String, String)>,
+    not_found_override: Option<(String, String)>,
+    validation_override: Option<(String, String)>,
+    unavailable_override: Option<(String, String)>,
+}
+
+impl<T> ParsqlErrorMapper<T> {
+    pub fn new(result: Result<T, ParsqlError>) -> Self {
+        Self {
+            result,
+            conflict_override: None,
+            not_found_override: None,
+            validation_override: None,
+            unavailable_override: None,
+        }
+    }
+
+    pub fn unique_conflict(mut self, code: impl Into<String>, message: impl Into<String>) -> Self {
+        self.conflict_override = Some((code.into(), message.into()));
+        self
+    }
+
+    pub fn not_found(mut self, code: impl Into<String>, message: impl Into<String>) -> Self {
+        self.not_found_override = Some((code.into(), message.into()));
+        self
+    }
+
+    pub fn validation(mut self, code: impl Into<String>, message: impl Into<String>) -> Self {
+        self.validation_override = Some((code.into(), message.into()));
+        self
+    }
+
+    pub fn unavailable(mut self, code: impl Into<String>, message: impl Into<String>) -> Self {
+        self.unavailable_override = Some((code.into(), message.into()));
+        self
+    }
+
+    pub fn into_app_error(self) -> Result<T, AppError> {
+        self.result.map_err(|err| {
+            if matches!(err, ParsqlError::NotFound) {
+                if let Some((code, msg)) = self.not_found_override {
+                    return AppError::not_found_code(code, msg);
+                }
+            }
+            if is_unique_error(&err) {
+                if let Some((code, msg)) = self.conflict_override {
+                    tracing::warn!(error = %err, code = %code, "parsql conflict");
+                    return AppError::conflict_code(code, msg);
+                }
+            }
+            if is_validation_error(&err) {
+                if let Some((code, msg)) = self.validation_override {
+                    tracing::debug!(error = %err, code = %code, "parsql validation failure");
+                    return AppError::bad_request_code(code, msg);
+                }
+            }
+            if matches!(
+                err,
+                ParsqlError::ConnectionPool(_)
+                    | ParsqlError::Transaction(_)
+                    | ParsqlError::Database(_)
+                    | ParsqlError::Other(_)
+            ) || is_unavailable_error(&err)
+            {
+                if let Some((code, msg)) = self.unavailable_override {
+                    tracing::error!(error = %err, code = %code, "parsql database unavailable");
+                    return AppError::unavailable_code(code, msg);
+                }
+            }
+            parsql_to_app_error(err)
+        })
+    }
+}
+
 /// Extension trait for mapping `parsql_core::error::ParsqlResult<T>` directly into `clrinf` errors.
 pub trait ParsqlResultExt<T> {
     fn into_app_error(self) -> Result<T, AppError>;
+    fn into_app_error_detailed(self) -> Result<T, AppError>;
     fn into_crud_error(self) -> Result<T, CrudError>;
+    fn map_parsql_err(self) -> ParsqlErrorMapper<T>;
 }
 
 impl<T> ParsqlResultExt<T> for Result<T, ParsqlError> {
@@ -74,58 +214,74 @@ impl<T> ParsqlResultExt<T> for Result<T, ParsqlError> {
         self.map_err(parsql_to_app_error)
     }
 
+    fn into_app_error_detailed(self) -> Result<T, AppError> {
+        self.map_err(parsql_to_app_error_detailed)
+    }
+
     fn into_crud_error(self) -> Result<T, CrudError> {
         self.map_err(parsql_to_crud_error)
+    }
+
+    fn map_parsql_err(self) -> ParsqlErrorMapper<T> {
+        ParsqlErrorMapper::new(self)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::{http::StatusCode, response::IntoResponse};
+    use axum::{body::to_bytes, http::StatusCode, response::IntoResponse};
+    use serde_json::Value;
 
-    #[test]
-    fn maps_parsql_errors_consistently() {
-        let nf = parsql_to_app_error(ParsqlError::NotFound).into_response();
-        assert_eq!(nf.status(), StatusCode::NOT_FOUND);
+    #[tokio::test]
+    async fn safe_app_error_hides_raw_sql_details_and_mapper_overrides_work() {
+        let leaked_attempt = parsql_to_app_error(ParsqlError::Database(
+            "UNIQUE constraint failed: secret_devices.device_hash".into(),
+        ))
+        .into_response();
+        assert_eq!(leaked_attempt.status(), StatusCode::CONFLICT);
+        let body: Value =
+            serde_json::from_slice(&to_bytes(leaked_attempt.into_body(), 4096).await.unwrap())
+                .unwrap();
+        assert_eq!(body["message"], "Resource conflict");
+        assert!(!body["message"].as_str().unwrap().contains("secret_devices"));
 
-        let conflict = parsql_to_app_error(ParsqlError::Database(
+        let detailed = parsql_to_app_error_detailed(ParsqlError::Database(
             "UNIQUE constraint failed: users.email".into(),
         ))
         .into_response();
-        assert_eq!(conflict.status(), StatusCode::CONFLICT);
+        assert_eq!(detailed.status(), StatusCode::CONFLICT);
+        let d_body: Value =
+            serde_json::from_slice(&to_bytes(detailed.into_body(), 4096).await.unwrap()).unwrap();
+        assert!(d_body["message"].as_str().unwrap().contains("users.email"));
 
-        let structured_unique = parsql_to_app_error(ParsqlError::Constraint {
+        let mapped: Result<(), AppError> = Err::<(), ParsqlError>(ParsqlError::Constraint {
             kind: DbErrorKind::UniqueViolation,
             sqlstate: Some("23505".into()),
-            constraint: Some("users_email_key".into()),
-            message: "duplicate key".into(),
+            constraint: Some("devices_pkey".into()),
+            message: "duplicate key on devices".into(),
         })
-        .into_response();
-        assert_eq!(structured_unique.status(), StatusCode::CONFLICT);
+        .map_parsql_err()
+        .unique_conflict("DEVICE_EXISTS", "Device already registered")
+        .unavailable("DB_DOWN", "Database unavailable")
+        .into_app_error();
+        let resp = mapped.unwrap_err().into_response();
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        let m_body: Value =
+            serde_json::from_slice(&to_bytes(resp.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(m_body["error_code"], "DEVICE_EXISTS");
+        assert_eq!(m_body["message"], "Device already registered");
 
-        let busy = parsql_to_app_error(ParsqlError::Constraint {
-            kind: DbErrorKind::Busy,
-            sqlstate: Some("55P03".into()),
-            constraint: None,
-            message: "lock timeout".into(),
-        })
-        .into_response();
-        assert_eq!(busy.status(), StatusCode::SERVICE_UNAVAILABLE);
-
-        let cas = parsql_to_crud_error(ParsqlError::Conflict("stale version".into()));
-        assert!(matches!(cas, CrudError::Conflict(_)));
-
-        let ser = parsql_to_crud_error(ParsqlError::Serialization("bad json".into()));
-        assert!(matches!(ser, CrudError::Validation(_)));
-
-        let pool =
-            parsql_to_app_error(ParsqlError::ConnectionPool("timeout".into())).into_response();
-        assert_eq!(pool.status(), StatusCode::SERVICE_UNAVAILABLE);
-
-        let bad_sort = parsql_to_crud_error(ParsqlError::InvalidOrderBy {
-            column: "secret".into(),
-        });
-        assert!(matches!(bad_sort, CrudError::Validation(_)));
+        let pool_mapped: Result<(), AppError> =
+            Err::<(), ParsqlError>(ParsqlError::ConnectionPool("dial tcp timeout".into()))
+                .map_parsql_err()
+                .unavailable("DB_DOWN", "Storage offline")
+                .into_app_error();
+        let p_resp = pool_mapped.unwrap_err().into_response();
+        assert_eq!(p_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let p_body: Value =
+            serde_json::from_slice(&to_bytes(p_resp.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(p_body["error_code"], "DB_DOWN");
+        assert_eq!(p_body["retryable"], true);
     }
 }

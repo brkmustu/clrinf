@@ -6,7 +6,7 @@ use clrinf_core::{
     },
     outbox::{OutboxDelivery, OutboxError, OutboxResult, OutboxStore},
 };
-use parsql_sqlite::{Connection, Transaction};
+use parsql_sqlite::{AsyncSqlitePool, Connection, Transaction};
 use rusqlite::{params, ErrorCode, OptionalExtension};
 use serde_json::Value;
 use std::future::Future;
@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
-fn validate_table_name(name: &str) -> Result<(), String> {
+pub(crate) fn validate_table_name(name: &str) -> Result<(), String> {
     let mut chars = name.chars();
     let Some(first) = chars.next() else {
         return Err("SQLite table name cannot be empty".into());
@@ -31,94 +31,66 @@ fn validate_table_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn now_ms() -> i64 {
+pub(crate) fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
         .unwrap_or(0)
 }
 
-fn lock_conn<'a>(
-    conn: &'a Arc<Mutex<Connection>>,
-    label: &str,
-) -> Result<MutexGuard<'a, Connection>, String> {
-    conn.lock()
-        .map_err(|_| format!("{label} SQLite connection lock poisoned"))
+#[derive(Clone)]
+pub(crate) enum SqliteBackend {
+    Sync(Arc<Mutex<Connection>>),
+    Async(AsyncSqlitePool),
 }
 
-/// [`OutboxStore`] backed by a shared `parsql-sqlite` connection so domain writes and
-/// outbox appends can share the exact same SQLite transaction.
-pub struct ParsqlSqliteOutboxStore {
-    conn: Arc<Mutex<Connection>>,
-    table: String,
-}
-
-impl ParsqlSqliteOutboxStore {
-    pub fn from_conn(conn: Arc<Mutex<Connection>>, table: &str) -> Result<Self, OutboxError> {
-        validate_table_name(table).map_err(OutboxError::Other)?;
-        {
-            let guard = lock_conn(&conn, "outbox").map_err(OutboxError::Other)?;
-            Self::init_schema(&guard, table)?;
-        }
-        Ok(Self {
-            conn,
-            table: table.to_string(),
-        })
+impl SqliteBackend {
+    pub(crate) fn lock_sync<'a>(
+        conn: &'a Arc<Mutex<Connection>>,
+        label: &str,
+    ) -> Result<MutexGuard<'a, Connection>, String> {
+        conn.lock()
+            .map_err(|_| format!("{label} SQLite connection lock poisoned"))
     }
 
-    pub fn in_memory(table: &str) -> Result<Self, OutboxError> {
-        let conn = Connection::open_in_memory()
-            .map_err(|e| OutboxError::Other(format!("Failed to open SQLite outbox: {e}")))?;
-        Self::from_conn(Arc::new(Mutex::new(conn)), table)
-    }
-
-    pub fn init_schema(conn: &Connection, table: &str) -> Result<(), OutboxError> {
-        validate_table_name(table).map_err(OutboxError::Other)?;
-        let ddl = format!(
-            "CREATE TABLE IF NOT EXISTS {table} (
-                tenant_id TEXT NOT NULL,
-                event_id TEXT NOT NULL,
-                payload TEXT NOT NULL,
-                status TEXT NOT NULL DEFAULT 'pending',
-                lease_token TEXT,
-                lease_until_ms INTEGER,
-                available_at_ms INTEGER NOT NULL,
-                attempts INTEGER NOT NULL DEFAULT 0,
-                created_at_ms INTEGER NOT NULL,
-                PRIMARY KEY (tenant_id, event_id)
-            );
-            CREATE INDEX IF NOT EXISTS idx_{table}_claim
-                ON {table}(status, available_at_ms, lease_until_ms);"
-        );
-        conn.execute_batch(&ddl)
-            .map_err(|e| OutboxError::Other(format!("Failed to init outbox schema: {e}")))
-    }
-
-    /// Appends an outbox event inside an existing `parsql-sqlite` [`Transaction`].
-    pub fn append_in_tx(
-        tx: &Transaction<'_>,
-        table: &str,
-        event: &Value,
-    ) -> Result<(), OutboxError> {
-        validate_table_name(table).map_err(OutboxError::Other)?;
-        let (tenant_id, event_id, payload) = extract_outbox_fields(event)?;
-        let now = now_ms();
-        let sql = format!(
-            "INSERT INTO {table} (tenant_id, event_id, payload, status, available_at_ms, created_at_ms)
-             VALUES (?1, ?2, ?3, 'pending', ?4, ?4)"
-        );
-        match tx.execute(&sql, params![tenant_id, event_id, payload, now]) {
-            Ok(_) => Ok(()),
-            Err(rusqlite::Error::SqliteFailure(err, _))
-                if err.code == ErrorCode::ConstraintViolation =>
-            {
-                Err(OutboxError::Duplicate(event_id))
+    pub(crate) async fn run_with<F, R>(&self, label: &'static str, f: F) -> Result<R, String>
+    where
+        F: FnOnce(&mut Connection) -> Result<R, String> + Send + 'static,
+        R: Send + 'static,
+    {
+        match self {
+            Self::Sync(conn) => {
+                let mut guard = Self::lock_sync(conn, label)?;
+                f(&mut guard)
             }
-            Err(e) => Err(OutboxError::Other(format!(
-                "SQLite outbox append failed: {e}"
-            ))),
+            Self::Async(pool) => pool
+                .interact(move |conn| f(conn).map_err(parsql_core::error::ParsqlError::Other))
+                .await
+                .map_err(|e| e.to_string()),
         }
     }
+}
+
+fn init_outbox_schema(conn: &Connection, table: &str) -> Result<(), String> {
+    validate_table_name(table)?;
+    let ddl = format!(
+        "CREATE TABLE IF NOT EXISTS {table} (
+            tenant_id TEXT NOT NULL,
+            event_id TEXT NOT NULL,
+            payload TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'pending',
+            lease_token TEXT,
+            lease_until_ms INTEGER,
+            available_at_ms INTEGER NOT NULL,
+            attempts INTEGER NOT NULL DEFAULT 0,
+            created_at_ms INTEGER NOT NULL,
+            PRIMARY KEY (tenant_id, event_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_{table}_claim
+            ON {table}(status, available_at_ms, lease_until_ms);"
+    );
+    conn.execute_batch(&ddl)
+        .map_err(|e| format!("Failed to init outbox schema: {e}"))
 }
 
 fn extract_outbox_fields(event: &Value) -> Result<(String, String, String), OutboxError> {
@@ -137,27 +109,183 @@ fn extract_outbox_fields(event: &Value) -> Result<(String, String, String), Outb
     Ok((tenant_id, event_id, payload))
 }
 
+fn sync_outbox_append(conn: &Connection, table: &str, event: &Value) -> Result<(), OutboxError> {
+    let (tenant_id, event_id, payload) = extract_outbox_fields(event)?;
+    let now = now_ms();
+    let sql = format!(
+        "INSERT INTO {table} (tenant_id, event_id, payload, status, available_at_ms, created_at_ms)
+         VALUES (?1, ?2, ?3, 'pending', ?4, ?4)"
+    );
+    match conn.execute(&sql, params![tenant_id, event_id, payload, now]) {
+        Ok(_) => Ok(()),
+        Err(rusqlite::Error::SqliteFailure(err, _))
+            if err.code == ErrorCode::ConstraintViolation =>
+        {
+            Err(OutboxError::Duplicate(event_id))
+        }
+        Err(e) => Err(OutboxError::Other(format!(
+            "SQLite outbox append failed: {e}"
+        ))),
+    }
+}
+
+fn sync_outbox_claim(
+    conn: &mut Connection,
+    table: &str,
+    limit: usize,
+    lease_ms: u64,
+) -> Result<Vec<OutboxDelivery>, OutboxError> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let now = now_ms();
+    let lease_until = now.saturating_add(i64::try_from(lease_ms).unwrap_or(i64::MAX));
+    let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+
+    let tx = conn
+        .transaction()
+        .map_err(|e| OutboxError::Other(format!("SQLite transaction failed: {e}")))?;
+    let select_sql = format!(
+        "SELECT tenant_id, event_id, payload FROM {table}
+         WHERE (status = 'pending' AND available_at_ms <= ?1)
+            OR (status = 'claimed' AND lease_until_ms IS NOT NULL AND lease_until_ms <= ?1)
+         ORDER BY available_at_ms ASC, created_at_ms ASC
+         LIMIT ?2"
+    );
+    let candidates: Vec<(String, String, String)> = {
+        let mut stmt = tx
+            .prepare(&select_sql)
+            .map_err(|e| OutboxError::Other(format!("SQLite prepare failed: {e}")))?;
+        let rows = stmt
+            .query_map(params![now, limit_i64], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
+            .map_err(|e| OutboxError::Other(format!("SQLite query failed: {e}")))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| OutboxError::Other(format!("SQLite row failed: {e}")))?);
+        }
+        out
+    };
+
+    let update_sql = format!(
+        "UPDATE {table} SET status = 'claimed', lease_token = ?1, lease_until_ms = ?2
+         WHERE tenant_id = ?3 AND event_id = ?4"
+    );
+    let mut deliveries = Vec::with_capacity(candidates.len());
+    for (tenant_id, event_id, payload_json) in candidates {
+        let token = Uuid::new_v4().to_string();
+        tx.execute(
+            &update_sql,
+            params![token, lease_until, tenant_id, event_id],
+        )
+        .map_err(|e| OutboxError::Other(format!("SQLite claim update failed: {e}")))?;
+        let event: Value = serde_json::from_str(&payload_json)
+            .map_err(|e| OutboxError::Other(format!("Failed to decode outbox event JSON: {e}")))?;
+        deliveries.push(OutboxDelivery { event, token });
+    }
+    tx.commit()
+        .map_err(|e| OutboxError::Other(format!("SQLite commit failed: {e}")))?;
+    Ok(deliveries)
+}
+
+/// [`OutboxStore`] backed by either a shared synchronous `parsql-sqlite::Connection` or
+/// `parsql_sqlite::AsyncSqlitePool` so domain writes and outbox appends share the same DB.
+#[derive(Clone)]
+pub struct ParsqlSqliteOutboxStore {
+    backend: SqliteBackend,
+    table: String,
+}
+
+impl ParsqlSqliteOutboxStore {
+    pub fn from_conn(conn: Arc<Mutex<Connection>>, table: &str) -> Result<Self, OutboxError> {
+        validate_table_name(table).map_err(OutboxError::Other)?;
+        {
+            let guard = SqliteBackend::lock_sync(&conn, "outbox").map_err(OutboxError::Other)?;
+            init_outbox_schema(&guard, table).map_err(OutboxError::Other)?;
+        }
+        Ok(Self {
+            backend: SqliteBackend::Sync(conn),
+            table: table.to_string(),
+        })
+    }
+
+    pub fn from_async_pool(pool: AsyncSqlitePool, table: &str) -> Result<Self, OutboxError> {
+        validate_table_name(table).map_err(OutboxError::Other)?;
+        Ok(Self {
+            backend: SqliteBackend::Async(pool),
+            table: table.to_string(),
+        })
+    }
+
+    pub fn in_memory(table: &str) -> Result<Self, OutboxError> {
+        let conn = Connection::open_in_memory()
+            .map_err(|e| OutboxError::Other(format!("Failed to open SQLite outbox: {e}")))?;
+        Self::from_conn(Arc::new(Mutex::new(conn)), table)
+    }
+
+    pub fn init_schema(conn: &Connection, table: &str) -> Result<(), OutboxError> {
+        init_outbox_schema(conn, table).map_err(OutboxError::Other)
+    }
+
+    pub async fn ensure_schema(&self) -> Result<(), OutboxError> {
+        let table = self.table.clone();
+        self.backend
+            .run_with("outbox", move |conn| init_outbox_schema(conn, &table))
+            .await
+            .map_err(OutboxError::Other)
+    }
+
+    /// Appends an outbox event inside an existing `parsql-sqlite` [`Transaction`].
+    pub fn append_in_tx(
+        tx: &Transaction<'_>,
+        table: &str,
+        event: &Value,
+    ) -> Result<(), OutboxError> {
+        validate_table_name(table).map_err(OutboxError::Other)?;
+        sync_outbox_append(tx, table, event)
+    }
+}
+
 impl OutboxStore for ParsqlSqliteOutboxStore {
     fn append(&self, event: Value) -> Pin<Box<dyn Future<Output = OutboxResult<()>> + Send + '_>> {
+        let table = self.table.clone();
         Box::pin(async move {
-            let (tenant_id, event_id, payload) = extract_outbox_fields(&event)?;
-            let now = now_ms();
-            let conn = lock_conn(&self.conn, "outbox").map_err(OutboxError::Other)?;
-            let sql = format!(
-                "INSERT INTO {} (tenant_id, event_id, payload, status, available_at_ms, created_at_ms)
-                 VALUES (?1, ?2, ?3, 'pending', ?4, ?4)",
-                self.table
-            );
-            match conn.execute(&sql, params![tenant_id, event_id, payload, now]) {
-                Ok(_) => Ok(()),
-                Err(rusqlite::Error::SqliteFailure(err, _))
-                    if err.code == ErrorCode::ConstraintViolation =>
-                {
-                    Err(OutboxError::Duplicate(event_id))
+            match &self.backend {
+                SqliteBackend::Sync(conn) => {
+                    let guard =
+                        SqliteBackend::lock_sync(conn, "outbox").map_err(OutboxError::Other)?;
+                    sync_outbox_append(&guard, &table, &event)
                 }
-                Err(e) => Err(OutboxError::Other(format!(
-                    "SQLite outbox append failed: {e}"
-                ))),
+                SqliteBackend::Async(pool) => {
+                    let (tenant_id, event_id, payload) = extract_outbox_fields(&event)?;
+                    let now = now_ms();
+                    let outcome = pool
+                        .interact(move |conn| {
+                            let sql = format!(
+                                "INSERT INTO {table} (tenant_id, event_id, payload, status, available_at_ms, created_at_ms)
+                                 VALUES (?1, ?2, ?3, 'pending', ?4, ?4)"
+                            );
+                            match conn.execute(&sql, params![tenant_id, event_id, payload, now]) {
+                                Ok(_) => Ok(None),
+                                Err(rusqlite::Error::SqliteFailure(err, _))
+                                    if err.code == ErrorCode::ConstraintViolation =>
+                                {
+                                    Ok(Some(event_id))
+                                }
+                                Err(e) => Err(parsql_core::error::ParsqlError::Other(format!(
+                                    "SQLite outbox append failed: {e}"
+                                ))),
+                            }
+                        })
+                        .await
+                        .map_err(|e| OutboxError::Other(e.to_string()))?;
+                    if let Some(dup_id) = outcome {
+                        Err(OutboxError::Duplicate(dup_id))
+                    } else {
+                        Ok(())
+                    }
+                }
             }
         })
     }
@@ -167,67 +295,14 @@ impl OutboxStore for ParsqlSqliteOutboxStore {
         limit: usize,
         lease_ms: u64,
     ) -> Pin<Box<dyn Future<Output = OutboxResult<Vec<OutboxDelivery>>> + Send + '_>> {
+        let table = self.table.clone();
         Box::pin(async move {
-            if limit == 0 {
-                return Ok(Vec::new());
-            }
-            let now = now_ms();
-            let lease_delta = i64::try_from(lease_ms).unwrap_or(i64::MAX);
-            let lease_until = now.saturating_add(lease_delta);
-            let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
-
-            let mut conn = lock_conn(&self.conn, "outbox").map_err(OutboxError::Other)?;
-            let tx = conn
-                .transaction()
-                .map_err(|e| OutboxError::Other(format!("SQLite transaction failed: {e}")))?;
-
-            let select_sql = format!(
-                "SELECT tenant_id, event_id, payload FROM {}
-                 WHERE (status = 'pending' AND available_at_ms <= ?1)
-                    OR (status = 'claimed' AND lease_until_ms IS NOT NULL AND lease_until_ms <= ?1)
-                 ORDER BY available_at_ms ASC, created_at_ms ASC
-                 LIMIT ?2",
-                self.table
-            );
-            let candidates: Vec<(String, String, String)> = {
-                let mut stmt = tx
-                    .prepare(&select_sql)
-                    .map_err(|e| OutboxError::Other(format!("SQLite prepare failed: {e}")))?;
-                let rows = stmt
-                    .query_map(params![now, limit_i64], |row| {
-                        Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-                    })
-                    .map_err(|e| OutboxError::Other(format!("SQLite query failed: {e}")))?;
-                let mut out = Vec::new();
-                for row in rows {
-                    out.push(
-                        row.map_err(|e| OutboxError::Other(format!("SQLite row failed: {e}")))?,
-                    );
-                }
-                out
-            };
-
-            let update_sql = format!(
-                "UPDATE {} SET status = 'claimed', lease_token = ?1, lease_until_ms = ?2
-                 WHERE tenant_id = ?3 AND event_id = ?4",
-                self.table
-            );
-            let mut deliveries = Vec::with_capacity(candidates.len());
-            for (tenant_id, event_id, payload_json) in candidates {
-                let token = Uuid::new_v4().to_string();
-                tx.execute(
-                    &update_sql,
-                    params![token, lease_until, tenant_id, event_id],
-                )
-                .map_err(|e| OutboxError::Other(format!("SQLite claim update failed: {e}")))?;
-                let event: Value = serde_json::from_str(&payload_json).map_err(|e| {
-                    OutboxError::Other(format!("Failed to decode outbox event JSON: {e}"))
-                })?;
-                deliveries.push(OutboxDelivery { event, token });
-            }
-            tx.commit()
-                .map_err(|e| OutboxError::Other(format!("SQLite commit failed: {e}")))?;
-            Ok(deliveries)
+            self.backend
+                .run_with("outbox", move |conn| {
+                    sync_outbox_claim(conn, &table, limit, lease_ms).map_err(|e| e.to_string())
+                })
+                .await
+                .map_err(OutboxError::Other)
         })
     }
 
@@ -240,22 +315,24 @@ impl OutboxStore for ParsqlSqliteOutboxStore {
         let tenant_id = tenant_id.to_owned();
         let event_id = event_id.to_owned();
         let token = token.to_owned();
+        let table = self.table.clone();
         Box::pin(async move {
-            let conn = lock_conn(&self.conn, "outbox").map_err(OutboxError::Other)?;
-            let sql = format!(
-                "UPDATE {} SET status = 'acked'
-                 WHERE tenant_id = ?1 AND event_id = ?2 AND lease_token = ?3 AND status = 'claimed'",
-                self.table
-            );
-            let rows = conn
-                .execute(&sql, params![tenant_id, event_id, token])
-                .map_err(|e| OutboxError::Other(format!("SQLite ack failed: {e}")))?;
-            if rows == 0 {
-                return Err(OutboxError::Other(
-                    "outbox lease not found or token mismatch".into(),
-                ));
-            }
-            Ok(())
+            self.backend
+                .run_with("outbox", move |conn| {
+                    let sql = format!(
+                        "UPDATE {table} SET status = 'acked'
+                         WHERE tenant_id = ?1 AND event_id = ?2 AND lease_token = ?3 AND status = 'claimed'"
+                    );
+                    let rows = conn
+                        .execute(&sql, params![tenant_id, event_id, token])
+                        .map_err(|e| format!("SQLite ack failed: {e}"))?;
+                    if rows == 0 {
+                        return Err("outbox lease not found or token mismatch".into());
+                    }
+                    Ok(())
+                })
+                .await
+                .map_err(OutboxError::Other)
         })
     }
 
@@ -269,32 +346,125 @@ impl OutboxStore for ParsqlSqliteOutboxStore {
         let tenant_id = tenant_id.to_owned();
         let event_id = event_id.to_owned();
         let token = token.to_owned();
+        let table = self.table.clone();
         Box::pin(async move {
             let available_at = now_ms().saturating_add(i64::try_from(delay_ms).unwrap_or(i64::MAX));
-            let conn = lock_conn(&self.conn, "outbox").map_err(OutboxError::Other)?;
-            let sql = format!(
-                "UPDATE {}
-                 SET status = 'pending', lease_token = NULL, lease_until_ms = NULL,
-                     available_at_ms = ?4, attempts = attempts + 1
-                 WHERE tenant_id = ?1 AND event_id = ?2 AND lease_token = ?3 AND status = 'claimed'",
-                self.table
-            );
-            let rows = conn
-                .execute(&sql, params![tenant_id, event_id, token, available_at])
-                .map_err(|e| OutboxError::Other(format!("SQLite retry update failed: {e}")))?;
-            if rows == 0 {
-                return Err(OutboxError::Other(
-                    "outbox lease not found or token mismatch".into(),
-                ));
-            }
-            Ok(())
+            self.backend
+                .run_with("outbox", move |conn| {
+                    let sql = format!(
+                        "UPDATE {table}
+                         SET status = 'pending', lease_token = NULL, lease_until_ms = NULL,
+                             available_at_ms = ?4, attempts = attempts + 1
+                         WHERE tenant_id = ?1 AND event_id = ?2 AND lease_token = ?3 AND status = 'claimed'"
+                    );
+                    let rows = conn
+                        .execute(&sql, params![tenant_id, event_id, token, available_at])
+                        .map_err(|e| format!("SQLite retry update failed: {e}"))?;
+                    if rows == 0 {
+                        return Err("outbox lease not found or token mismatch".into());
+                    }
+                    Ok(())
+                })
+                .await
+                .map_err(OutboxError::Other)
         })
     }
 }
 
-/// [`IdempotencyStore`] backed by a shared `parsql-sqlite` connection with optional TTL.
+fn init_idem_schema(conn: &Connection, table: &str) -> Result<(), String> {
+    validate_table_name(table)?;
+    let ddl = format!(
+        "CREATE TABLE IF NOT EXISTS {table} (
+            tenant_id TEXT NOT NULL,
+            operation TEXT NOT NULL,
+            idempotency_key TEXT NOT NULL,
+            status TEXT NOT NULL,
+            owner_token TEXT,
+            result_json TEXT,
+            expires_at_ms INTEGER,
+            updated_at_ms INTEGER NOT NULL,
+            PRIMARY KEY (tenant_id, operation, idempotency_key)
+        );
+        CREATE INDEX IF NOT EXISTS idx_{table}_expires
+            ON {table}(expires_at_ms);"
+    );
+    conn.execute_batch(&ddl)
+        .map_err(|e| format!("Failed to init idempotency schema: {e}"))
+}
+
+fn sync_idem_claim(
+    conn: &mut Connection,
+    table: &str,
+    key: &IdempotencyKey,
+    ttl_ms: Option<u64>,
+) -> Result<IdempotencyClaim, String> {
+    let now = now_ms();
+    let expires_at = ttl_ms.map(|ttl| now.saturating_add(i64::try_from(ttl).unwrap_or(i64::MAX)));
+    let tx = conn
+        .transaction()
+        .map_err(|e| format!("SQLite transaction failed: {e}"))?;
+
+    let cleanup_sql = format!(
+        "DELETE FROM {table}
+         WHERE tenant_id = ?1 AND operation = ?2 AND idempotency_key = ?3
+           AND expires_at_ms IS NOT NULL AND expires_at_ms <= ?4"
+    );
+    tx.execute(
+        &cleanup_sql,
+        params![key.tenant_id, key.operation, key.key, now],
+    )
+    .map_err(|e| format!("SQLite cleanup failed: {e}"))?;
+
+    let select_sql = format!(
+        "SELECT status, result_json FROM {table}
+         WHERE tenant_id = ?1 AND operation = ?2 AND idempotency_key = ?3"
+    );
+    let existing: Option<(String, Option<String>)> = tx
+        .query_row(
+            &select_sql,
+            params![key.tenant_id, key.operation, key.key],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(|e| format!("SQLite lookup failed: {e}"))?;
+
+    let claim = match existing {
+        Some((status, Some(result_json))) if status == "completed" => {
+            let result: Value = serde_json::from_str(&result_json)
+                .map_err(|e| format!("Failed to decode cached result: {e}"))?;
+            IdempotencyClaim::Completed { result }
+        }
+        Some(_) => IdempotencyClaim::Busy,
+        None => {
+            let token = Uuid::new_v4().to_string();
+            let insert_sql = format!(
+                "INSERT INTO {table} (tenant_id, operation, idempotency_key, status, owner_token, expires_at_ms, updated_at_ms)
+                 VALUES (?1, ?2, ?3, 'in_flight', ?4, ?5, ?6)"
+            );
+            tx.execute(
+                &insert_sql,
+                params![
+                    key.tenant_id,
+                    key.operation,
+                    key.key,
+                    token,
+                    expires_at,
+                    now
+                ],
+            )
+            .map_err(|e| format!("SQLite claim failed: {e}"))?;
+            IdempotencyClaim::Acquired { token }
+        }
+    };
+    tx.commit()
+        .map_err(|e| format!("SQLite commit failed: {e}"))?;
+    Ok(claim)
+}
+
+/// [`IdempotencyStore`] backed by `parsql-sqlite` (sync `Connection` or `AsyncSqlitePool`).
+#[derive(Clone)]
 pub struct ParsqlSqliteIdempotencyStore {
-    conn: Arc<Mutex<Connection>>,
+    backend: SqliteBackend,
     table: String,
     ttl_ms: Option<u64>,
 }
@@ -303,11 +473,21 @@ impl ParsqlSqliteIdempotencyStore {
     pub fn from_conn(conn: Arc<Mutex<Connection>>, table: &str) -> Result<Self, IdempotencyError> {
         validate_table_name(table).map_err(IdempotencyError::Other)?;
         {
-            let guard = lock_conn(&conn, "idempotency").map_err(IdempotencyError::Other)?;
-            Self::init_schema(&guard, table)?;
+            let guard =
+                SqliteBackend::lock_sync(&conn, "idempotency").map_err(IdempotencyError::Other)?;
+            init_idem_schema(&guard, table).map_err(IdempotencyError::Other)?;
         }
         Ok(Self {
-            conn,
+            backend: SqliteBackend::Sync(conn),
+            table: table.to_string(),
+            ttl_ms: None,
+        })
+    }
+
+    pub fn from_async_pool(pool: AsyncSqlitePool, table: &str) -> Result<Self, IdempotencyError> {
+        validate_table_name(table).map_err(IdempotencyError::Other)?;
+        Ok(Self {
+            backend: SqliteBackend::Async(pool),
             table: table.to_string(),
             ttl_ms: None,
         })
@@ -326,34 +506,46 @@ impl ParsqlSqliteIdempotencyStore {
     }
 
     pub fn init_schema(conn: &Connection, table: &str) -> Result<(), IdempotencyError> {
-        validate_table_name(table).map_err(IdempotencyError::Other)?;
-        let ddl = format!(
-            "CREATE TABLE IF NOT EXISTS {table} (
-                tenant_id TEXT NOT NULL,
-                operation TEXT NOT NULL,
-                idempotency_key TEXT NOT NULL,
-                status TEXT NOT NULL,
-                owner_token TEXT,
-                result_json TEXT,
-                expires_at_ms INTEGER,
-                updated_at_ms INTEGER NOT NULL,
-                PRIMARY KEY (tenant_id, operation, idempotency_key)
-            );
-            CREATE INDEX IF NOT EXISTS idx_{table}_expires
-                ON {table}(expires_at_ms);"
-        );
-        conn.execute_batch(&ddl)
-            .map_err(|e| IdempotencyError::Other(format!("Failed to init idempotency schema: {e}")))
+        init_idem_schema(conn, table).map_err(IdempotencyError::Other)
+    }
+
+    pub async fn ensure_schema(&self) -> Result<(), IdempotencyError> {
+        let table = self.table.clone();
+        self.backend
+            .run_with("idempotency", move |conn| init_idem_schema(conn, &table))
+            .await
+            .map_err(IdempotencyError::Other)
     }
 
     pub fn purge_expired(&self) -> Result<usize, IdempotencyError> {
-        let conn = lock_conn(&self.conn, "idempotency").map_err(IdempotencyError::Other)?;
+        let SqliteBackend::Sync(ref conn) = self.backend else {
+            return Err(IdempotencyError::Other(
+                "Use purge_expired_async() with AsyncSqlitePool".into(),
+            ));
+        };
+        let guard =
+            SqliteBackend::lock_sync(conn, "idempotency").map_err(IdempotencyError::Other)?;
         let sql = format!(
             "DELETE FROM {} WHERE expires_at_ms IS NOT NULL AND expires_at_ms <= ?1",
             self.table
         );
-        conn.execute(&sql, params![now_ms()])
+        guard
+            .execute(&sql, params![now_ms()])
             .map_err(|e| IdempotencyError::Other(format!("SQLite purge failed: {e}")))
+    }
+
+    pub async fn purge_expired_async(&self) -> Result<usize, IdempotencyError> {
+        let table = self.table.clone();
+        self.backend
+            .run_with("idempotency", move |conn| {
+                let sql = format!(
+                    "DELETE FROM {table} WHERE expires_at_ms IS NOT NULL AND expires_at_ms <= ?1"
+                );
+                conn.execute(&sql, params![now_ms()])
+                    .map_err(|e| format!("SQLite purge failed: {e}"))
+            })
+            .await
+            .map_err(IdempotencyError::Other)
     }
 }
 
@@ -363,76 +555,15 @@ impl IdempotencyStore for ParsqlSqliteIdempotencyStore {
         key: &IdempotencyKey,
     ) -> Pin<Box<dyn Future<Output = IdempotencyResult<IdempotencyClaim>> + Send + '_>> {
         let key = key.clone();
+        let table = self.table.clone();
+        let ttl_ms = self.ttl_ms;
         Box::pin(async move {
-            let now = now_ms();
-            let expires_at = self
-                .ttl_ms
-                .map(|ttl| now.saturating_add(i64::try_from(ttl).unwrap_or(i64::MAX)));
-
-            let mut conn = lock_conn(&self.conn, "idempotency").map_err(IdempotencyError::Other)?;
-            let tx = conn
-                .transaction()
-                .map_err(|e| IdempotencyError::Other(format!("SQLite transaction failed: {e}")))?;
-
-            let cleanup_sql = format!(
-                "DELETE FROM {}
-                 WHERE tenant_id = ?1 AND operation = ?2 AND idempotency_key = ?3
-                   AND expires_at_ms IS NOT NULL AND expires_at_ms <= ?4",
-                self.table
-            );
-            tx.execute(
-                &cleanup_sql,
-                params![key.tenant_id, key.operation, key.key, now],
-            )
-            .map_err(|e| IdempotencyError::Other(format!("SQLite cleanup failed: {e}")))?;
-
-            let select_sql = format!(
-                "SELECT status, result_json FROM {}
-                 WHERE tenant_id = ?1 AND operation = ?2 AND idempotency_key = ?3",
-                self.table
-            );
-            let existing: Option<(String, Option<String>)> = tx
-                .query_row(
-                    &select_sql,
-                    params![key.tenant_id, key.operation, key.key],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )
-                .optional()
-                .map_err(|e| IdempotencyError::Other(format!("SQLite lookup failed: {e}")))?;
-
-            let claim = match existing {
-                Some((status, Some(result_json))) if status == "completed" => {
-                    let result: Value = serde_json::from_str(&result_json).map_err(|e| {
-                        IdempotencyError::Other(format!("Failed to decode cached result: {e}"))
-                    })?;
-                    IdempotencyClaim::Completed { result }
-                }
-                Some(_) => IdempotencyClaim::Busy,
-                None => {
-                    let token = Uuid::new_v4().to_string();
-                    let insert_sql = format!(
-                        "INSERT INTO {} (tenant_id, operation, idempotency_key, status, owner_token, expires_at_ms, updated_at_ms)
-                         VALUES (?1, ?2, ?3, 'in_flight', ?4, ?5, ?6)",
-                        self.table
-                    );
-                    tx.execute(
-                        &insert_sql,
-                        params![
-                            key.tenant_id,
-                            key.operation,
-                            key.key,
-                            token,
-                            expires_at,
-                            now
-                        ],
-                    )
-                    .map_err(|e| IdempotencyError::Other(format!("SQLite claim failed: {e}")))?;
-                    IdempotencyClaim::Acquired { token }
-                }
-            };
-            tx.commit()
-                .map_err(|e| IdempotencyError::Other(format!("SQLite commit failed: {e}")))?;
-            Ok(claim)
+            self.backend
+                .run_with("idempotency", move |conn| {
+                    sync_idem_claim(conn, &table, &key, ttl_ms)
+                })
+                .await
+                .map_err(IdempotencyError::Other)
         })
     }
 
@@ -444,35 +575,39 @@ impl IdempotencyStore for ParsqlSqliteIdempotencyStore {
     ) -> Pin<Box<dyn Future<Output = IdempotencyResult<()>> + Send + '_>> {
         let key = key.clone();
         let token = token.to_owned();
+        let table = self.table.clone();
+        let ttl_ms = self.ttl_ms;
         Box::pin(async move {
             let now = now_ms();
-            let expires_at = self
-                .ttl_ms
-                .map(|ttl| now.saturating_add(i64::try_from(ttl).unwrap_or(i64::MAX)));
+            let expires_at =
+                ttl_ms.map(|ttl| now.saturating_add(i64::try_from(ttl).unwrap_or(i64::MAX)));
             let result_json = serde_json::to_string(&result)
                 .map_err(|e| IdempotencyError::Other(format!("Failed to serialize result: {e}")))?;
-            let conn = lock_conn(&self.conn, "idempotency").map_err(IdempotencyError::Other)?;
-            let sql = format!(
-                "UPDATE {}
-                 SET status = 'completed', result_json = ?4, expires_at_ms = ?5, updated_at_ms = ?6
-                 WHERE tenant_id = ?1 AND operation = ?2 AND idempotency_key = ?3
-                   AND status = 'in_flight' AND owner_token = ?7",
-                self.table
-            );
-            let rows = conn
-                .execute(
-                    &sql,
-                    params![
-                        key.tenant_id,
-                        key.operation,
-                        key.key,
-                        result_json,
-                        expires_at,
-                        now,
-                        token
-                    ],
-                )
-                .map_err(|e| IdempotencyError::Other(format!("SQLite complete failed: {e}")))?;
+            let rows = self
+                .backend
+                .run_with("idempotency", move |conn| {
+                    let sql = format!(
+                        "UPDATE {table}
+                         SET status = 'completed', result_json = ?4, expires_at_ms = ?5, updated_at_ms = ?6
+                         WHERE tenant_id = ?1 AND operation = ?2 AND idempotency_key = ?3
+                           AND status = 'in_flight' AND owner_token = ?7"
+                    );
+                    conn.execute(
+                        &sql,
+                        params![
+                            key.tenant_id,
+                            key.operation,
+                            key.key,
+                            result_json,
+                            expires_at,
+                            now,
+                            token
+                        ],
+                    )
+                    .map_err(|e| format!("SQLite complete failed: {e}"))
+                })
+                .await
+                .map_err(IdempotencyError::Other)?;
             if rows == 0 {
                 return Err(IdempotencyError::NotOwned);
             }
@@ -487,17 +622,21 @@ impl IdempotencyStore for ParsqlSqliteIdempotencyStore {
     ) -> Pin<Box<dyn Future<Output = IdempotencyResult<()>> + Send + '_>> {
         let key = key.clone();
         let token = token.to_owned();
+        let table = self.table.clone();
         Box::pin(async move {
-            let conn = lock_conn(&self.conn, "idempotency").map_err(IdempotencyError::Other)?;
-            let sql = format!(
-                "DELETE FROM {}
-                 WHERE tenant_id = ?1 AND operation = ?2 AND idempotency_key = ?3
-                   AND status = 'in_flight' AND owner_token = ?4",
-                self.table
-            );
-            let rows = conn
-                .execute(&sql, params![key.tenant_id, key.operation, key.key, token])
-                .map_err(|e| IdempotencyError::Other(format!("SQLite release failed: {e}")))?;
+            let rows = self
+                .backend
+                .run_with("idempotency", move |conn| {
+                    let sql = format!(
+                        "DELETE FROM {table}
+                         WHERE tenant_id = ?1 AND operation = ?2 AND idempotency_key = ?3
+                           AND status = 'in_flight' AND owner_token = ?4"
+                    );
+                    conn.execute(&sql, params![key.tenant_id, key.operation, key.key, token])
+                        .map_err(|e| format!("SQLite release failed: {e}"))
+                })
+                .await
+                .map_err(IdempotencyError::Other)?;
             if rows == 0 {
                 return Err(IdempotencyError::NotOwned);
             }
@@ -506,34 +645,56 @@ impl IdempotencyStore for ParsqlSqliteIdempotencyStore {
     }
 }
 
-/// [`CrudStore`] backed by a shared `parsql-sqlite` connection so typed `parsql` tables and
-/// `clrinf` auto-generated CRUD entities live side-by-side in one SQLite database.
+fn init_crud_schema(conn: &Connection, table: &str) -> Result<(), String> {
+    validate_table_name(table)?;
+    let ddl = format!(
+        "CREATE TABLE IF NOT EXISTS {table} (
+            tenant_id TEXT NOT NULL,
+            id TEXT NOT NULL,
+            payload TEXT NOT NULL,
+            PRIMARY KEY (tenant_id, id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_{table}_tenant ON {table}(tenant_id);"
+    );
+    conn.execute_batch(&ddl)
+        .map_err(|e| format!("Failed to initialize table: {e}"))
+}
+
+/// [`CrudStore`] backed by `parsql-sqlite` (sync `Connection` or `AsyncSqlitePool`).
 pub struct ParsqlSqliteCrudStore<T: CrudEntity> {
-    conn: Arc<Mutex<Connection>>,
+    backend: SqliteBackend,
     table: String,
     _marker: PhantomData<T>,
+}
+
+impl<T: CrudEntity> Clone for ParsqlSqliteCrudStore<T> {
+    fn clone(&self) -> Self {
+        Self {
+            backend: self.backend.clone(),
+            table: self.table.clone(),
+            _marker: PhantomData,
+        }
+    }
 }
 
 impl<T: CrudEntity> ParsqlSqliteCrudStore<T> {
     pub fn from_conn(conn: Arc<Mutex<Connection>>, table: &str) -> Result<Self, CrudError> {
         validate_table_name(table).map_err(CrudError::Validation)?;
         {
-            let guard = lock_conn(&conn, "crud").map_err(CrudError::Storage)?;
-            let ddl = format!(
-                "CREATE TABLE IF NOT EXISTS {table} (
-                    tenant_id TEXT NOT NULL,
-                    id TEXT NOT NULL,
-                    payload TEXT NOT NULL,
-                    PRIMARY KEY (tenant_id, id)
-                );
-                CREATE INDEX IF NOT EXISTS idx_{table}_tenant ON {table}(tenant_id);"
-            );
-            guard
-                .execute_batch(&ddl)
-                .map_err(|e| CrudError::Storage(format!("Failed to initialize table: {e}")))?;
+            let guard = SqliteBackend::lock_sync(&conn, "crud").map_err(CrudError::Storage)?;
+            init_crud_schema(&guard, table).map_err(CrudError::Storage)?;
         }
         Ok(Self {
-            conn,
+            backend: SqliteBackend::Sync(conn),
+            table: table.to_string(),
+            _marker: PhantomData,
+        })
+    }
+
+    pub fn from_async_pool(pool: AsyncSqlitePool, table: &str) -> Result<Self, CrudError> {
+        validate_table_name(table).map_err(CrudError::Validation)?;
+        Ok(Self {
+            backend: SqliteBackend::Async(pool),
             table: table.to_string(),
             _marker: PhantomData,
         })
@@ -544,20 +705,32 @@ impl<T: CrudEntity> ParsqlSqliteCrudStore<T> {
             .map_err(|e| CrudError::Storage(format!("Failed to open SQLite DB: {e}")))?;
         Self::from_conn(Arc::new(Mutex::new(conn)), table)
     }
+
+    pub async fn ensure_schema(&self) -> Result<(), CrudError> {
+        let table = self.table.clone();
+        self.backend
+            .run_with("crud", move |conn| init_crud_schema(conn, &table))
+            .await
+            .map_err(CrudError::Storage)
+    }
 }
 
 #[async_trait]
 impl<T: CrudEntity> CrudStore<T> for ParsqlSqliteCrudStore<T> {
     async fn get_by_id(&self, tenant_id: &str, id: &T::Id) -> Result<Option<T>, CrudError> {
-        let conn = lock_conn(&self.conn, "crud").map_err(CrudError::Storage)?;
-        let sql = format!(
-            "SELECT payload FROM {} WHERE tenant_id = ?1 AND id = ?2",
-            self.table
-        );
-        let raw: Option<String> = conn
-            .query_row(&sql, params![tenant_id, id.to_string()], |row| row.get(0))
-            .optional()
-            .map_err(|e| CrudError::Storage(format!("SQLite get_by_id failed: {e}")))?;
+        let tenant = tenant_id.to_owned();
+        let id_str = id.to_string();
+        let table = self.table.clone();
+        let raw = self
+            .backend
+            .run_with("crud", move |conn| {
+                let sql = format!("SELECT payload FROM {table} WHERE tenant_id = ?1 AND id = ?2");
+                conn.query_row(&sql, params![tenant, id_str], |row| row.get::<_, String>(0))
+                    .optional()
+                    .map_err(|e| format!("SQLite get_by_id failed: {e}"))
+            })
+            .await
+            .map_err(CrudError::Storage)?;
         raw.map(|json| {
             serde_json::from_str::<T>(&json)
                 .map_err(|e| CrudError::Storage(format!("Failed to decode entity JSON: {e}")))
@@ -568,20 +741,31 @@ impl<T: CrudEntity> CrudStore<T> for ParsqlSqliteCrudStore<T> {
     async fn list(&self, tenant_id: &str, query: &CrudQuery) -> Result<PagedResult<T>, CrudError> {
         let q = query.normalized();
         let needle = q.search.as_ref().map(|s| s.to_ascii_lowercase());
-        let conn = lock_conn(&self.conn, "crud").map_err(CrudError::Storage)?;
-        let sql = format!(
-            "SELECT payload FROM {} WHERE tenant_id = ?1 ORDER BY id ASC",
-            self.table
-        );
-        let mut stmt = conn
-            .prepare(&sql)
-            .map_err(|e| CrudError::Storage(format!("SQLite prepare failed: {e}")))?;
-        let rows = stmt
-            .query_map(params![tenant_id], |row| row.get::<_, String>(0))
-            .map_err(|e| CrudError::Storage(format!("SQLite list query failed: {e}")))?;
+        let tenant = tenant_id.to_owned();
+        let table = self.table.clone();
+
+        let raws = self
+            .backend
+            .run_with("crud", move |conn| {
+                let sql =
+                    format!("SELECT payload FROM {table} WHERE tenant_id = ?1 ORDER BY id ASC");
+                let mut stmt = conn
+                    .prepare(&sql)
+                    .map_err(|e| format!("SQLite prepare failed: {e}"))?;
+                let rows = stmt
+                    .query_map(params![tenant], |row| row.get::<_, String>(0))
+                    .map_err(|e| format!("SQLite list query failed: {e}"))?;
+                let mut out = Vec::new();
+                for row in rows {
+                    out.push(row.map_err(|e| format!("SQLite row failed: {e}"))?);
+                }
+                Ok(out)
+            })
+            .await
+            .map_err(CrudError::Storage)?;
+
         let mut matching = Vec::new();
-        for row in rows {
-            let raw = row.map_err(|e| CrudError::Storage(format!("SQLite row failed: {e}")))?;
+        for raw in raws {
             if let Some(ref n) = needle {
                 if !raw.to_ascii_lowercase().contains(n) {
                     continue;
@@ -604,67 +788,103 @@ impl<T: CrudEntity> CrudStore<T> for ParsqlSqliteCrudStore<T> {
 
     async fn create(&self, tenant_id: &str, mut entity: T) -> Result<T, CrudError> {
         entity.set_tenant_id(tenant_id.to_string());
+        let tenant = tenant_id.to_owned();
         let id = entity.id().to_string();
         let payload = serde_json::to_string(&entity)
             .map_err(|e| CrudError::Validation(format!("Failed to serialize entity: {e}")))?;
-        let conn = lock_conn(&self.conn, "crud").map_err(CrudError::Storage)?;
-        let sql = format!(
-            "INSERT INTO {} (tenant_id, id, payload) VALUES (?1, ?2, ?3)",
-            self.table
-        );
-        match conn.execute(&sql, params![tenant_id, id, payload]) {
-            Ok(_) => Ok(entity),
-            Err(rusqlite::Error::SqliteFailure(err, _))
-                if err.code == ErrorCode::ConstraintViolation =>
-            {
-                Err(CrudError::Conflict(format!(
-                    "entity '{}' already exists",
-                    entity.id()
-                )))
-            }
-            Err(e) => Err(CrudError::Storage(format!("SQLite insert failed: {e}"))),
+        let table = self.table.clone();
+
+        enum InsertOutcome {
+            Inserted,
+            Duplicate,
+        }
+
+        let outcome = self
+            .backend
+            .run_with("crud", move |conn| {
+                let sql =
+                    format!("INSERT INTO {table} (tenant_id, id, payload) VALUES (?1, ?2, ?3)");
+                match conn.execute(&sql, params![tenant, id, payload]) {
+                    Ok(_) => Ok(InsertOutcome::Inserted),
+                    Err(rusqlite::Error::SqliteFailure(err, _))
+                        if err.code == ErrorCode::ConstraintViolation =>
+                    {
+                        Ok(InsertOutcome::Duplicate)
+                    }
+                    Err(e) => Err(format!("SQLite insert failed: {e}")),
+                }
+            })
+            .await
+            .map_err(CrudError::Storage)?;
+
+        match outcome {
+            InsertOutcome::Inserted => Ok(entity),
+            InsertOutcome::Duplicate => Err(CrudError::Conflict(format!(
+                "entity '{}' already exists",
+                entity.id()
+            ))),
         }
     }
 
     async fn update(&self, tenant_id: &str, mut entity: T) -> Result<T, CrudError> {
         entity.set_tenant_id(tenant_id.to_string());
+        let tenant = tenant_id.to_owned();
         let id = entity.id().to_string();
+        let next_version = entity.version();
         let payload = serde_json::to_string(&entity)
             .map_err(|e| CrudError::Validation(format!("Failed to serialize entity: {e}")))?;
-        let conn = lock_conn(&self.conn, "crud").map_err(CrudError::Storage)?;
-        if let Some(next_version) = entity.version() {
-            let select_sql = format!(
-                "SELECT payload FROM {} WHERE tenant_id = ?1 AND id = ?2",
-                self.table
-            );
-            let existing_raw: Option<String> = conn
-                .query_row(&select_sql, params![tenant_id, id], |row| row.get(0))
-                .optional()
-                .map_err(|e| CrudError::Storage(format!("SQLite read failed: {e}")))?;
-            let Some(existing_raw) = existing_raw else {
+        let table = self.table.clone();
+
+        let existing_raw = if next_version.is_some() {
+            self.backend
+                .run_with("crud", move |conn| {
+                    let select_sql =
+                        format!("SELECT payload FROM {table} WHERE tenant_id = ?1 AND id = ?2");
+                    conn.query_row(&select_sql, params![tenant, id], |row| {
+                        row.get::<_, String>(0)
+                    })
+                    .optional()
+                    .map_err(|e| format!("SQLite read failed: {e}"))
+                })
+                .await
+                .map_err(CrudError::Storage)?
+        } else {
+            None
+        };
+
+        if let Some(next_ver) = next_version {
+            let Some(raw) = existing_raw else {
                 return Err(CrudError::NotFound(format!(
                     "entity '{}' not found",
                     entity.id()
                 )));
             };
-            let existing: T = serde_json::from_str(&existing_raw)
+            let existing: T = serde_json::from_str(&raw)
                 .map_err(|e| CrudError::Storage(format!("Failed to decode entity: {e}")))?;
-            if let Some(curr_version) = existing.version() {
-                if next_version <= curr_version {
+            if let Some(curr_ver) = existing.version() {
+                if next_ver <= curr_ver {
                     return Err(CrudError::Conflict(format!(
-                        "stale version for entity '{}': expected > {curr_version}, got {next_version}",
+                        "stale version for entity '{}': expected > {curr_ver}, got {next_ver}",
                         entity.id()
                     )));
                 }
             }
         }
-        let sql = format!(
-            "UPDATE {} SET payload = ?3 WHERE tenant_id = ?1 AND id = ?2",
-            self.table
-        );
-        let rows = conn
-            .execute(&sql, params![tenant_id, id, payload])
-            .map_err(|e| CrudError::Storage(format!("SQLite update failed: {e}")))?;
+
+        let tenant2 = tenant_id.to_owned();
+        let id2 = entity.id().to_string();
+        let table2 = self.table.clone();
+        let rows = self
+            .backend
+            .run_with("crud", move |conn| {
+                let sql =
+                    format!("UPDATE {table2} SET payload = ?3 WHERE tenant_id = ?1 AND id = ?2");
+                conn.execute(&sql, params![tenant2, id2, payload])
+                    .map_err(|e| format!("SQLite update failed: {e}"))
+            })
+            .await
+            .map_err(CrudError::Storage)?;
+
         if rows == 0 {
             return Err(CrudError::NotFound(format!(
                 "entity '{}' not found",
@@ -675,14 +895,18 @@ impl<T: CrudEntity> CrudStore<T> for ParsqlSqliteCrudStore<T> {
     }
 
     async fn delete(&self, tenant_id: &str, id: &T::Id) -> Result<bool, CrudError> {
-        let conn = lock_conn(&self.conn, "crud").map_err(CrudError::Storage)?;
-        let sql = format!(
-            "DELETE FROM {} WHERE tenant_id = ?1 AND id = ?2",
-            self.table
-        );
-        let rows = conn
-            .execute(&sql, params![tenant_id, id.to_string()])
-            .map_err(|e| CrudError::Storage(format!("SQLite delete failed: {e}")))?;
+        let tenant = tenant_id.to_owned();
+        let id_str = id.to_string();
+        let table = self.table.clone();
+        let rows = self
+            .backend
+            .run_with("crud", move |conn| {
+                let sql = format!("DELETE FROM {table} WHERE tenant_id = ?1 AND id = ?2");
+                conn.execute(&sql, params![tenant, id_str])
+                    .map_err(|e| format!("SQLite delete failed: {e}"))
+            })
+            .await
+            .map_err(CrudError::Storage)?;
         Ok(rows > 0)
     }
 }
@@ -716,7 +940,6 @@ mod tests {
             .unwrap()
             .with_ttl_ms(60_000);
 
-        // Atomic domain insert via parsql-sqlite + clrinf outbox append inside one Transaction.
         {
             let mut guard = shared.lock().unwrap();
             let tx = guard.transaction().unwrap();
@@ -784,24 +1007,62 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn parsql_sqlite_crud_store_roundtrip() {
-        let store = ParsqlSqliteCrudStore::<Item>::in_memory("crud_items").unwrap();
-        let created = store
+    async fn async_sqlite_pool_backs_crud_outbox_and_idempotency() {
+        let pool = AsyncSqlitePool::open_in_memory().await.unwrap();
+        let crud =
+            ParsqlSqliteCrudStore::<Item>::from_async_pool(pool.clone(), "async_items").unwrap();
+        let outbox =
+            ParsqlSqliteOutboxStore::from_async_pool(pool.clone(), "async_outbox").unwrap();
+        let idem = ParsqlSqliteIdempotencyStore::from_async_pool(pool, "async_idem")
+            .unwrap()
+            .with_ttl_ms(60_000);
+
+        crud.ensure_schema().await.unwrap();
+        outbox.ensure_schema().await.unwrap();
+        idem.ensure_schema().await.unwrap();
+
+        let created = crud
             .create(
                 "tenant-a",
                 Item {
-                    id: "1".into(),
+                    id: "a-1".into(),
                     tenant_id: String::new(),
-                    name: "Alpha".into(),
+                    name: "AsyncAlpha".into(),
                 },
             )
             .await
             .unwrap();
         assert_eq!(created.tenant_id, "tenant-a");
-        assert!(store
-            .get_by_id("tenant-b", &"1".to_string())
+        assert!(matches!(
+            crud.create("tenant-a", created.clone()).await,
+            Err(CrudError::Conflict(_))
+        ));
+
+        outbox
+            .append(json!({ "tenant_id": "tenant-a", "event_id": "ev-1" }))
             .await
-            .unwrap()
-            .is_none());
+            .unwrap();
+        let batch = outbox.claim(5, 5_000).await.unwrap();
+        assert_eq!(batch.len(), 1);
+        outbox
+            .acknowledge("tenant-a", "ev-1", &batch[0].token)
+            .await
+            .unwrap();
+
+        let key = IdempotencyKey {
+            tenant_id: "tenant-a".into(),
+            operation: "op".into(),
+            key: "k1".into(),
+        };
+        let IdempotencyClaim::Acquired { token } = idem.claim(&key).await.unwrap() else {
+            panic!("expected Acquired");
+        };
+        idem.complete(&key, &token, json!({ "done": true }))
+            .await
+            .unwrap();
+        assert!(matches!(
+            idem.claim(&key).await.unwrap(),
+            IdempotencyClaim::Completed { .. }
+        ));
     }
 }

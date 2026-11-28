@@ -174,3 +174,97 @@ async fn payload_too_large_rate_limit_and_business_rule_errors_work() {
     assert_eq!(rule_body["code"], "QUOTA_EXCEEDED");
     assert_eq!(rule_body["tenant"], "public");
 }
+
+#[tokio::test]
+async fn error_field_with_context_rule_status_override_and_health_passthrough_work() {
+    use clrinf_adapters::health_router;
+    use clrinf_core::{
+        health::{HealthProbe, HealthState, ProbeReport},
+        rules::RulePipeline,
+    };
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::Arc;
+
+    struct DegradedProbe;
+    impl HealthProbe for DegradedProbe {
+        fn name(&self) -> &str {
+            "db"
+        }
+
+        fn check(&self) -> Pin<Box<dyn Future<Output = ProbeReport> + Send + '_>> {
+            Box::pin(async {
+                ProbeReport {
+                    name: "db".into(),
+                    state: HealthState::Unhealthy,
+                    detail: Some("connection refused".into()),
+                    latency_ms: 4,
+                }
+            })
+        }
+    }
+
+    assert_eq!(
+        AppError::unauthorized_code("TOKEN_REVOKED", "revoked").status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    let cfg = ContextConfig::permissive("public")
+        .with_error_format(ErrorWireFormat::ErrorFieldWithContext);
+
+    let app = health_router(vec![Arc::new(DegradedProbe)])
+        .route(
+            "/rule-conflict",
+            get(|| async {
+                let pipe = RulePipeline::<String>::new().check_with_status(
+                    1,
+                    409,
+                    "ALREADY_EXISTS",
+                    |s, _| s != "dup",
+                    "Duplicate record",
+                );
+                let ctx = RequestContext::root("t1").unwrap();
+                pipe.evaluate(&"dup".into(), &ctx)
+                    .await
+                    .map_err(AppError::from)
+            }),
+        )
+        .layer(axum::middleware::from_fn_with_state(
+            cfg,
+            context_middleware_with,
+        ));
+
+    let conflict = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/rule-conflict")
+                .header("x-correlation-id", "corr-xyz")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(conflict.status(), StatusCode::CONFLICT);
+    let c_body: Value =
+        serde_json::from_slice(&to_bytes(conflict.into_body(), 4096).await.unwrap()).unwrap();
+    assert_eq!(c_body["code"], "ALREADY_EXISTS");
+    assert_eq!(c_body["error"], "Duplicate record");
+    assert_eq!(c_body["correlation_id"], "corr-xyz");
+    assert_eq!(c_body["tenant_id"], "public");
+
+    let health = app
+        .oneshot(
+            Request::builder()
+                .uri("/health")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(health.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let h_body: Value =
+        serde_json::from_slice(&to_bytes(health.into_body(), 4096).await.unwrap()).unwrap();
+    assert_eq!(h_body["status"], "unhealthy");
+    assert_eq!(h_body["checks"][0]["name"], "db");
+}

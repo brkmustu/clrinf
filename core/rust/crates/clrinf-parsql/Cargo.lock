@@ -219,6 +219,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "tokio-postgres",
+ "tracing",
  "uuid",
 ]
 
@@ -802,9 +803,11 @@ version = "0.6.0"
 source = "registry+file:///C:/Users/dsi/.cargo/local-registry/index"
 checksum = "a47d951995badf4e6fba832b5e5a1b430f0b6d035b2a3bb54c2f80f03112e084"
 dependencies = [
+ "async-trait",
  "parsql-core",
  "parsql-macros",
  "rusqlite",
+ "tokio",
 ]
 
 [[package]]
