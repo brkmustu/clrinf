@@ -755,18 +755,18 @@ dependencies = [
 
 [[package]]
 name = "parsql-core"
-version = "0.6.0"
-source = "registry+file:///C:/Users/dsi/.cargo/local-registry/index"
-checksum = "437b95bb7a15d797db40119d51b3905374b572a210ec494f554d0f2d55a2d068"
+version = "0.6.4"
+source = "registry+file:///C:/Users/Esra/.cargo/local-registry/index"
+checksum = "09079839a105ddc635ef697859028924451ab454bf432a2c65e3d8ae3a11a126"
 dependencies = [
  "thiserror",
 ]
 
 [[package]]
 name = "parsql-deadpool-postgres"
-version = "0.6.0"
-source = "registry+file:///C:/Users/dsi/.cargo/local-registry/index"
-checksum = "8cd0fd84c85067c002d952166814f932888b6b23fa53abd6d0526123e83438fd"
+version = "0.6.4"
+source = "registry+file:///C:/Users/Esra/.cargo/local-registry/index"
+checksum = "42583cd9775bc9def0f484398b0c3f1069a0e7cd3b23c1aa3099e2d5a160a3e8"
 dependencies = [
  "async-trait",
  "deadpool-postgres",
@@ -777,9 +777,9 @@ dependencies = [
 
 [[package]]
 name = "parsql-macros"
-version = "0.6.0"
-source = "registry+file:///C:/Users/dsi/.cargo/local-registry/index"
-checksum = "3cf5036be0781ea7dd3a38b29474ffc5b182b8e52a9a509c3217bc175615fcd8"
+version = "0.6.4"
+source = "registry+file:///C:/Users/Esra/.cargo/local-registry/index"
+checksum = "4af3ab34bb0c813645ce65752c4a34c6aa2ce303c3079990d9c33fbc13a68f30"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -788,9 +788,9 @@ dependencies = [
 
 [[package]]
 name = "parsql-scramdb"
-version = "0.6.0"
-source = "registry+file:///C:/Users/dsi/.cargo/local-registry/index"
-checksum = "f864627957ddff409d4e84b90cc6a475e3ab9e2a0e54a41f7dc58da6129f864f"
+version = "0.6.4"
+source = "registry+file:///C:/Users/Esra/.cargo/local-registry/index"
+checksum = "4cc5f119112ffb2c17b69a51b54d0f4e99f6a462770bb9e1eace90f43840c131"
 dependencies = [
  "async-trait",
  "deadpool-postgres",
@@ -807,9 +807,9 @@ dependencies = [
 
 [[package]]
 name = "parsql-sqlite"
-version = "0.6.0"
-source = "registry+file:///C:/Users/dsi/.cargo/local-registry/index"
-checksum = "a47d951995badf4e6fba832b5e5a1b430f0b6d035b2a3bb54c2f80f03112e084"
+version = "0.6.4"
+source = "registry+file:///C:/Users/Esra/.cargo/local-registry/index"
+checksum = "90a1d0508d9fda778ba47b3b3894de4fd76306105cc97396dbff04eb96d232c9"
 dependencies = [
  "async-trait",
  "parsql-core",
@@ -820,9 +820,9 @@ dependencies = [
 
 [[package]]
 name = "parsql-tokio-postgres"
-version = "0.6.0"
-source = "registry+file:///C:/Users/dsi/.cargo/local-registry/index"
-checksum = "6249eb5082486e4ee9449961d83003ba6674423299285ca83a67b60c6e733eee"
+version = "0.6.4"
+source = "registry+file:///C:/Users/Esra/.cargo/local-registry/index"
+checksum = "952eecc30ef9afdd823e415a86ea41fc32570686eef793d79906402b56ba04ee"
 dependencies = [
  "async-trait",
  "parsql-core",
