@@ -774,3 +774,163 @@ async fn pure_ed25519_token_service_works_with_manual_clock_without_ring() {
         &b"t-pure"[..]
     );
 }
+
+#[cfg(feature = "jwt-hs256-rust-crypto")]
+#[tokio::test]
+async fn pure_hs256_token_service_and_optional_extractors_work() {
+    use clrinf_adapters::{
+        optional_typed_auth_middleware, OptionalAuthenticated, OptionalVerifiedSession,
+        PureHs256TokenService, TypedAuthConfig,
+    };
+    use clrinf_core::auth::{AuthError, ClaimsContext, RevocationChecker};
+    use clrinf_core::ManualClock;
+    use serde::{Deserialize, Serialize};
+
+    #[derive(Clone, Debug, Serialize, Deserialize)]
+    struct HsClaims {
+        sub: String,
+        tenant_id: String,
+        jti: String,
+        iss: String,
+        aud: String,
+        nbf: i64,
+        exp: i64,
+        iat: i64,
+    }
+    impl ClaimsContext for HsClaims {
+        fn tenant_id(&self) -> Option<&str> {
+            Some(&self.tenant_id)
+        }
+        fn token_id(&self) -> Option<&str> {
+            Some(&self.jti)
+        }
+    }
+
+    let clock = Arc::new(ManualClock::from_secs(2_000));
+    let svc = Arc::new(
+        PureHs256TokenService::<HsClaims>::from_secret(b"super-secret-hs256-key-at-least-32-bytes")
+            .unwrap()
+            .with_issuer("korteks")
+            .with_audience("korteks-api")
+            .with_leeway(30)
+            .with_clock(Arc::clone(&clock) as Arc<dyn clrinf_core::Clock>),
+    );
+    let wrong_svc =
+        PureHs256TokenService::<HsClaims>::from_secret(b"different-secret-key-at-least-32-bytes")
+            .unwrap()
+            .with_issuer("korteks")
+            .with_audience("korteks-api")
+            .with_clock(Arc::clone(&clock) as Arc<dyn clrinf_core::Clock>);
+
+    let tok = svc
+        .issue_claims(&HsClaims {
+            sub: "u1".into(),
+            tenant_id: "t1".into(),
+            jti: "j1".into(),
+            iss: "korteks".into(),
+            aud: "korteks-api".into(),
+            nbf: 1_990,
+            exp: 2_060,
+            iat: 2_000,
+        })
+        .unwrap();
+
+    assert_eq!(svc.verify_claims_sync(&tok).unwrap().sub, "u1");
+    assert!(matches!(
+        wrong_svc.verify_claims_sync(&tok),
+        Err(AuthError::InvalidToken(_))
+    ));
+
+    clock.set_secs(2_090);
+    assert_eq!(svc.verify_claims_sync(&tok).unwrap().sub, "u1");
+    clock.set_secs(2_091);
+    assert!(matches!(
+        svc.verify_claims_sync(&tok),
+        Err(AuthError::TokenExpired)
+    ));
+    clock.set_secs(2_000);
+
+    struct DenyJ2;
+    impl RevocationChecker for DenyJ2 {
+        fn is_revoked(
+            &self,
+            token_id: &str,
+        ) -> Pin<Box<dyn Future<Output = AuthResult<bool>> + Send + '_>> {
+            let rev = token_id == "j2";
+            Box::pin(async move { Ok(rev) })
+        }
+    }
+
+    let rev_tok = svc
+        .issue_claims(&HsClaims {
+            sub: "u2".into(),
+            tenant_id: "t1".into(),
+            jti: "j2".into(),
+            iss: "korteks".into(),
+            aud: "korteks-api".into(),
+            nbf: 1_990,
+            exp: 2_060,
+            iat: 2_000,
+        })
+        .unwrap();
+
+    let app = Router::new()
+        .route(
+            "/pub",
+            get(
+                |OptionalAuthenticated(opt): OptionalAuthenticated<HsClaims>,
+                 OptionalVerifiedSession(ver): OptionalVerifiedSession<HsClaims>| async move {
+                    format!(
+                        "{}:{}",
+                        opt.map(|c| c.sub).unwrap_or_else(|| "anon".into()),
+                        ver.map(|c| c.jti).unwrap_or_else(|| "none".into())
+                    )
+                },
+            ),
+        )
+        .layer(middleware::from_fn_with_state(
+            TypedAuthConfig::new(svc).with_revocation_checker(Arc::new(DenyJ2)),
+            optional_typed_auth_middleware,
+        ));
+
+    let anon = app
+        .clone()
+        .oneshot(Request::builder().uri("/pub").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(anon.status(), StatusCode::OK);
+    assert_eq!(to_bytes(anon.into_body(), 4096).await.unwrap(), &b"anon:none"[..]);
+
+    let revoked = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/pub")
+                .header("authorization", format!("Bearer {rev_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(revoked.status(), StatusCode::OK);
+    assert_eq!(
+        to_bytes(revoked.into_body(), 4096).await.unwrap(),
+        &b"anon:none"[..]
+    );
+
+    let authed = app
+        .oneshot(
+            Request::builder()
+                .uri("/pub")
+                .header("authorization", format!("Bearer {tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(authed.status(), StatusCode::OK);
+    assert_eq!(
+        to_bytes(authed.into_body(), 4096).await.unwrap(),
+        &b"u1:j1"[..]
+    );
+}

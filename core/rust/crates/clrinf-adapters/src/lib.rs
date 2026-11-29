@@ -5,6 +5,8 @@ pub mod http;
 pub mod jwt_ed25519;
 #[cfg(feature = "jwt-ed25519-rust-crypto")]
 pub mod jwt_ed25519_pure;
+#[cfg(feature = "jwt-hs256-rust-crypto")]
+pub mod jwt_hs256_pure;
 pub mod limits;
 pub mod memory;
 #[cfg(feature = "postgres")]
@@ -34,6 +36,8 @@ pub use jwt_ed25519::Ed25519TokenService;
 pub use jwt_ed25519_pure::PureEd25519TokenService as Ed25519TokenService;
 #[cfg(feature = "jwt-ed25519-rust-crypto")]
 pub use jwt_ed25519_pure::PureEd25519TokenService;
+#[cfg(feature = "jwt-hs256-rust-crypto")]
+pub use jwt_hs256_pure::PureHs256TokenService;
 pub use limits::{ConcurrencyGuard, KeyedConnectionLimiter, KeyedConnectionPermit};
 pub use memory::MemoryWorkflowStore;
 #[cfg(feature = "postgres")]
@@ -45,8 +49,9 @@ pub use postgres_outbox::PostgresOutboxStore;
 pub use runtime::{graceful_shutdown_signal, ServiceBuilder};
 pub use security::{
     apply_no_store_headers, auth_middleware, extract_bearer_or_cookie, extract_bearer_token,
-    extract_cookie_token, no_store_middleware, origin_allowlist_middleware, typed_auth_middleware,
-    with_no_store, AuthConfig, Authenticated, MissingOriginPolicy, OriginAllowlist, SameSite,
+    extract_cookie_token, no_store_middleware, optional_typed_auth_middleware,
+    origin_allowlist_middleware, typed_auth_middleware, with_no_store, AuthConfig, Authenticated,
+    MissingOriginPolicy, OptionalAuthenticated, OptionalVerifiedSession, OriginAllowlist, SameSite,
     SessionCookieBuilder, TypedAuthConfig, VerifiedSession,
 };
 #[cfg(feature = "sqlite")]

@@ -1,4 +1,5 @@
 use crate::error::parsql_to_crud_error;
+use crate::outbox_schema::{OutboxSchema, SqlDialectStyle};
 use crate::postgres::{
     is_pg_unique_violation, now_ms, ParsqlPostgresCrudStore, ParsqlPostgresIdempotencyStore,
     ParsqlPostgresOutboxStore,
@@ -28,8 +29,12 @@ pub struct ParsqlScramDbOutboxStore {
 
 impl ParsqlScramDbOutboxStore {
     pub fn from_pool(pool: Pool, table: impl Into<String>) -> Result<Self, OutboxError> {
+        Self::from_pool_with_schema(pool, OutboxSchema::default_for(table))
+    }
+
+    pub fn from_pool_with_schema(pool: Pool, schema: OutboxSchema) -> Result<Self, OutboxError> {
         Ok(Self {
-            inner: ParsqlPostgresOutboxStore::new(pool, table)?,
+            inner: ParsqlPostgresOutboxStore::with_schema(pool, schema)?,
         })
     }
 
@@ -37,17 +42,33 @@ impl ParsqlScramDbOutboxStore {
         config: &ScramDbConfig,
         table: impl Into<String>,
     ) -> Result<Self, OutboxError> {
+        Self::from_config_with_schema(config, OutboxSchema::default_for(table))
+    }
+
+    pub fn from_config_with_schema(
+        config: &ScramDbConfig,
+        schema: OutboxSchema,
+    ) -> Result<Self, OutboxError> {
         let pool = create_pool(config).map_err(|e| OutboxError::Other(e.to_string()))?;
-        Self::from_pool(pool, table)
+        Self::from_pool_with_schema(pool, schema)
     }
 
     pub fn from_url(url: &str, table: impl Into<String>) -> Result<Self, OutboxError> {
+        Self::from_url_with_schema(url, OutboxSchema::default_for(table))
+    }
+
+    pub fn from_url_with_schema(url: &str, schema: OutboxSchema) -> Result<Self, OutboxError> {
         let cfg = ScramDbConfig::from_url(url);
-        Self::from_config(&cfg, table)
+        Self::from_config_with_schema(&cfg, schema)
     }
 
     pub fn pool(&self) -> &Pool {
         self.inner.pool()
+    }
+
+    #[must_use]
+    pub fn schema(&self) -> &OutboxSchema {
+        self.inner.schema()
     }
 
     pub async fn ensure_schema(&self) -> Result<(), OutboxError> {
@@ -61,6 +82,15 @@ impl ParsqlScramDbOutboxStore {
         event: &Value,
     ) -> Result<(), OutboxError> {
         ParsqlPostgresOutboxStore::append_in_tx(tx, table, event).await
+    }
+
+    /// Appends an outbox event using a custom [`OutboxSchema`] inside an active ScramDB [`Transaction`].
+    pub async fn append_in_tx_with_schema(
+        tx: &Transaction<'_>,
+        schema: &OutboxSchema,
+        event: &Value,
+    ) -> Result<(), OutboxError> {
+        ParsqlPostgresOutboxStore::append_in_tx_with_schema(tx, schema, event).await
     }
 }
 
@@ -81,7 +111,7 @@ impl OutboxStore for ParsqlScramDbOutboxStore {
             let now = now_ms();
             let lease_until = now.saturating_add(i64::try_from(lease_ms).unwrap_or(i64::MAX));
             let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
-            let table = self.inner.table();
+            let schema = self.inner.schema();
 
             let client = self
                 .pool()
@@ -89,46 +119,42 @@ impl OutboxStore for ParsqlScramDbOutboxStore {
                 .await
                 .map_err(|e| OutboxError::Other(format!("ScramDB pool error: {e}")))?;
 
-            let select_sql = format!(
-                "SELECT tenant_id, event_id
-                 FROM {table}
-                 WHERE (status = 'pending' AND available_at_ms <= $1)
-                    OR (status = 'claimed' AND lease_until_ms IS NOT NULL AND lease_until_ms <= $1)
-                 ORDER BY available_at_ms ASC, created_at_ms ASC
-                 LIMIT $2"
-            );
+            let select_sql = schema.select_claim_candidates_sql(SqlDialectStyle::Postgres, false, false);
             let candidates = client
                 .query(&select_sql, &[&now, &limit_i64])
                 .await
                 .map_err(|e| OutboxError::Other(format!("ScramDB outbox scan failed: {e}")))?;
 
-            let claim_sql = format!(
-                "UPDATE {table}
-                 SET status = 'claimed', lease_token = $1, lease_until_ms = $2
-                 WHERE tenant_id = $3 AND event_id = $4
-                   AND ((status = 'pending' AND available_at_ms <= $5)
-                        OR (status = 'claimed' AND lease_until_ms IS NOT NULL AND lease_until_ms <= $5))
-                 RETURNING payload"
-            );
+            let claim_sql = schema.claim_update_sql(SqlDialectStyle::Postgres, true);
+            let has_tenant = schema.tenant_column.is_some();
 
             let mut out = Vec::with_capacity(candidates.len());
             for row in candidates {
-                let tenant_id: String = row.try_get(0).map_err(|e| {
-                    OutboxError::Other(format!("Failed to read outbox tenant_id: {e}"))
-                })?;
-                let event_id: String = row.try_get(1).map_err(|e| {
-                    OutboxError::Other(format!("Failed to read outbox event_id: {e}"))
-                })?;
                 let token = Uuid::new_v4().to_string();
-                let claimed = client
-                    .query_opt(
-                        &claim_sql,
-                        &[&token, &lease_until, &tenant_id, &event_id, &now],
-                    )
-                    .await
-                    .map_err(|e| {
-                        OutboxError::Other(format!("ScramDB outbox CAS claim failed: {e}"))
+                let claimed = if has_tenant {
+                    let tenant_id: String = row.try_get(0).map_err(|e| {
+                        OutboxError::Other(format!("Failed to read outbox tenant_id: {e}"))
                     })?;
+                    let event_id: String = row.try_get(1).map_err(|e| {
+                        OutboxError::Other(format!("Failed to read outbox event_id: {e}"))
+                    })?;
+                    client
+                        .query_opt(
+                            &claim_sql,
+                            &[&token, &lease_until, &tenant_id, &event_id, &now],
+                        )
+                        .await
+                } else {
+                    let event_id: String = row.try_get(0).map_err(|e| {
+                        OutboxError::Other(format!("Failed to read outbox event_id: {e}"))
+                    })?;
+                    client
+                        .query_opt(&claim_sql, &[&token, &lease_until, &event_id, &now])
+                        .await
+                }
+                .map_err(|e| {
+                    OutboxError::Other(format!("ScramDB outbox CAS claim failed: {e}"))
+                })?;
                 if let Some(claimed_row) = claimed {
                     let payload_json: String = claimed_row.try_get(0).map_err(|e| {
                         OutboxError::Other(format!("Failed to read outbox payload: {e}"))

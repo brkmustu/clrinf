@@ -236,7 +236,7 @@ pub fn run(root: &Path, only: Option<&[PathBuf]>) -> Result<VerifyReport> {
             }
         }
         if only.is_none() {
-            if let Some(parsql_cfg) = &r.file.parsql {
+            for parsql_cfg in &r.file.parsql {
                 check_parsql(root, parsql_cfg, &mut checks, &mut issues);
             }
         }
@@ -297,15 +297,24 @@ pub fn run(root: &Path, only: Option<&[PathBuf]>) -> Result<VerifyReport> {
     })
 }
 
+fn parsql_prefix(cfg: &ParsqlVerifyConfig) -> String {
+    match cfg.name.as_deref().map(str::trim) {
+        Some(name) if !name.is_empty() => format!("parsql[{name}]"),
+        _ => "parsql".to_string(),
+    }
+}
+
 fn check_parsql(
     root: &Path,
     cfg: &ParsqlVerifyConfig,
     checks: &mut Vec<String>,
     issues: &mut Vec<VerifyIssue>,
 ) {
+    let prefix = parsql_prefix(cfg);
     let schema_mode = cfg.schema_check.as_deref();
     if schema_mode == Some("snapshot") || !cfg.schema_snapshots.is_empty() {
-        checks.push("parsql:snapshots".to_string());
+        let src = format!("{prefix}:snapshots");
+        checks.push(src.clone());
         let snapshots: Vec<&str> = if cfg.schema_snapshots.is_empty() {
             vec!["parsql-schema.json"]
         } else {
@@ -315,7 +324,7 @@ fn check_parsql(
             let path = root.join(rel);
             if !path.is_file() {
                 issues.push(VerifyIssue {
-                    source: "parsql:snapshots".into(),
+                    source: src.clone(),
                     severity: IssueSeverity::Error,
                     code: "PARSQL_SCHEMA_SNAPSHOT_MISSING".into(),
                     message: format!("Missing parsql schema snapshot '{rel}'"),
@@ -330,7 +339,7 @@ fn check_parsql(
             {
                 Some(json) if json.get("tables").is_some() => {}
                 Some(_) => issues.push(VerifyIssue {
-                    source: "parsql:snapshots".into(),
+                    source: src.clone(),
                     severity: IssueSeverity::Error,
                     code: "PARSQL_SCHEMA_SNAPSHOT_INVALID".into(),
                     message: format!("parsql schema snapshot '{rel}' is missing a 'tables' field"),
@@ -338,7 +347,7 @@ fn check_parsql(
                     line: Some(1),
                 }),
                 None => issues.push(VerifyIssue {
-                    source: "parsql:snapshots".into(),
+                    source: src.clone(),
                     severity: IssueSeverity::Error,
                     code: "PARSQL_SCHEMA_SNAPSHOT_INVALID".into(),
                     message: format!("Failed to parse parsql schema snapshot '{rel}' as JSON"),
@@ -350,7 +359,8 @@ fn check_parsql(
     }
 
     if cfg.migrate_lint_strict {
-        checks.push("parsql:migrate-lint".to_string());
+        let src = format!("{prefix}:migrate-lint");
+        checks.push(src.clone());
         let mut cmd = std::process::Command::new("parsql");
         cmd.arg("migrate").arg("lint").arg("--strict");
         if let Some(config) = &cfg.config {
@@ -371,7 +381,7 @@ fn check_parsql(
         cmd.current_dir(root);
         run_parsql_step(
             &mut cmd,
-            "parsql:migrate-lint",
+            &src,
             "PARSQL_MIGRATE_LINT_FAILED",
             "`parsql migrate lint --strict`",
             cfg.config.clone().or_else(|| cfg.migrations_dir.clone()),
@@ -381,7 +391,8 @@ fn check_parsql(
     }
 
     if cfg.migrate_validate {
-        checks.push("parsql:migrate-validate".to_string());
+        let src = format!("{prefix}:migrate-validate");
+        checks.push(src.clone());
         let mut cmd = std::process::Command::new("parsql");
         cmd.arg("migrate").arg("validate");
         if let Some(config) = &cfg.config {
@@ -396,7 +407,7 @@ fn check_parsql(
         cmd.current_dir(root);
         run_parsql_step(
             &mut cmd,
-            "parsql:migrate-validate",
+            &src,
             "PARSQL_MIGRATE_VALIDATE_FAILED",
             "`parsql migrate validate`",
             cfg.config.clone().or_else(|| cfg.migrations_dir.clone()),
@@ -406,7 +417,8 @@ fn check_parsql(
     }
 
     if cfg.schema_drift_check {
-        checks.push("parsql:schema-drift".to_string());
+        let src = format!("{prefix}:schema-drift");
+        checks.push(src.clone());
         let snapshots: Vec<&str> = if cfg.schema_snapshots.is_empty() {
             vec!["parsql-schema.json"]
         } else {
@@ -430,7 +442,7 @@ fn check_parsql(
             cmd.current_dir(root);
             run_parsql_step(
                 &mut cmd,
-                "parsql:schema-drift",
+                &src,
                 "PARSQL_SCHEMA_DRIFT",
                 &format!("`parsql schema check` for '{snap}'"),
                 Some(snap.to_string()),
@@ -442,7 +454,8 @@ fn check_parsql(
 
     if cfg.run_cargo_check {
         if let Some(mode @ ("snapshot" | "live")) = schema_mode {
-            checks.push("parsql:schema-check".to_string());
+            let src = format!("{prefix}:schema-check");
+            checks.push(src.clone());
             let mut cmd = std::process::Command::new("cargo");
             cmd.arg("check");
             if let Some(manifest) = &cfg.cargo_manifest {
@@ -454,7 +467,7 @@ fn check_parsql(
                 Ok(out) => {
                     let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
                     issues.push(VerifyIssue {
-                        source: "parsql:schema-check".into(),
+                        source: src,
                         severity: IssueSeverity::Error,
                         code: "PARSQL_SCHEMA_CHECK_FAILED".into(),
                         message: format!(
@@ -465,7 +478,7 @@ fn check_parsql(
                     });
                 }
                 Err(err) => issues.push(VerifyIssue {
-                    source: "parsql:schema-check".into(),
+                    source: src,
                     severity: IssueSeverity::Error,
                     code: "PARSQL_SCHEMA_CHECK_FAILED".into(),
                     message: format!("Failed to invoke `cargo check`: {err}"),
@@ -721,6 +734,40 @@ mod tests {
         assert!(rep.checks.contains(&"parsql:migrate-lint".to_string()));
         assert!(rep.checks.contains(&"parsql:migrate-validate".to_string()));
         assert!(rep.checks.contains(&"parsql:schema-drift".to_string()));
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn parsql_multi_db_array_of_tables_verifies_each_database() {
+        let dir =
+            std::env::temp_dir().join(format!("clrinf-verify-multi-parsql-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("db-a")).unwrap();
+        std::fs::create_dir_all(dir.join("db-b")).unwrap();
+        std::fs::write(dir.join("db-a/parsql-schema.json"), "{\"tables\": {}}").unwrap();
+        std::fs::write(
+            dir.join("clrinf.rules.toml"),
+            concat!(
+                "[[parsql]]\n",
+                "name = \"db-a\"\n",
+                "schema_check = \"snapshot\"\n",
+                "schema_snapshots = [\"db-a/parsql-schema.json\"]\n\n",
+                "[[parsql]]\n",
+                "name = \"db-b\"\n",
+                "schema_check = \"snapshot\"\n",
+                "schema_snapshots = [\"db-b/parsql-schema.json\"]\n",
+            ),
+        )
+        .unwrap();
+
+        let rep = run(&dir, None).unwrap();
+        assert!(!rep.is_valid);
+        assert!(rep.checks.contains(&"parsql[db-a]:snapshots".to_string()));
+        assert!(rep.checks.contains(&"parsql[db-b]:snapshots".to_string()));
+        assert_eq!(rep.issues.len(), 1);
+        assert_eq!(rep.issues[0].source, "parsql[db-b]:snapshots");
+        assert_eq!(rep.issues[0].code, "PARSQL_SCHEMA_SNAPSHOT_MISSING");
 
         let _ = std::fs::remove_dir_all(dir);
     }

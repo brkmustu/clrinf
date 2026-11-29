@@ -5,6 +5,20 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [0.2.2] - 2026-11-29
+
+### Added
+- **Pure-Rust HS256 JWT & Optional Auth Middleware (`clrinf-adapters`):**
+  - Added `jwt-hs256-rust-crypto` feature (`hmac 0.12` + `sha2 0.10` + `base64`) and `PureHs256TokenService<C>` implementing `TypedTokenService<C>` with `kid`, `leeway_secs`, `issuer`, `audience`, and constant-time MAC verification.
+  - Added `optional_typed_auth_middleware`, `OptionalAuthenticated<C>`, and `OptionalVerifiedSession<C>` extractors for soft/optional authentication routes.
+- **Tracing-Only HTTP Context Mode (`clrinf-adapters`):**
+  - Added `ContextMode::TracingOnly { default_tenant: String }`, `ContextConfig::tracing_only(...)`, and `with_passthrough_all_errors(...)` so apps can propagate `RequestContext`, `x-request-id`, and `x-correlation-id` without breaking existing error envelopes or tenant rules.
+- **Configurable `OutboxSchema` & `parsql 0.6.5` Alignment (`clrinf-parsql`):**
+  - Added `OutboxSchema` (with optional `tenant_column` via `.without_tenant_column()` and per-column builders) across `ParsqlPostgresOutboxStore`, `ParsqlScramDbOutboxStore`, and `ParsqlSqliteOutboxStore`.
+  - Updated `parsql-*` dependencies to `0.6.5`.
+- **Multi-DB `[[parsql]]` Verification (`clrinf-codegen` / `clrinf` CLI):**
+  - `clrinf.rules.toml` now accepts both `[parsql]` and an array of named `[[parsql]]` blocks (`parsql[<name>]:*` verification scopes).
+
 ## [0.2.1] - 2026-11-29
 
 ### Added

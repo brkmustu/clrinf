@@ -273,12 +273,20 @@ fn map_auth_error(err: AuthError) -> AppError {
     }
 }
 
-async fn run_typed_auth<T, C>(cfg: TypedAuthConfig<T, C>, mut req: Request, next: Next) -> Response
+async fn run_typed_auth<T, C>(
+    cfg: TypedAuthConfig<T, C>,
+    mut req: Request,
+    next: Next,
+    required: bool,
+) -> Response
 where
     T: TypedTokenService<C>,
     C: ClaimsContext + Clone + Send + Sync + 'static,
 {
     let Some(token) = extract_bearer_or_cookie(req.headers(), cfg.cookie_name.as_deref()) else {
+        if !required {
+            return next.run(req).await;
+        }
         return AppError::unauthorized_code(
             "MISSING_CREDENTIALS",
             "Missing authentication credentials",
@@ -288,28 +296,44 @@ where
 
     let claims = match cfg.token_service.verify_claims(&token).await {
         Ok(claims) => claims,
-        Err(err) => return map_auth_error(err).into_response(),
+        Err(err) => {
+            if !required {
+                return next.run(req).await;
+            }
+            return map_auth_error(err).into_response();
+        }
     };
 
     let mut session_verified_statefully = false;
     if let (Some(checker), Some(token_id)) = (&cfg.revocation_checker, claims.token_id()) {
         match checker.is_revoked(token_id).await {
             Ok(true) => {
+                if !required {
+                    return next.run(req).await;
+                }
                 return AppError::unauthorized_code(
                     "TOKEN_REVOKED",
                     "Authentication token has been revoked",
                 )
-                .into_response()
+                .into_response();
             }
             Ok(false) => {
                 session_verified_statefully = true;
             }
-            Err(err) => return map_auth_error(err).into_response(),
+            Err(err) => {
+                if !required {
+                    return next.run(req).await;
+                }
+                return map_auth_error(err).into_response();
+            }
         }
     }
 
     if let Some(validator) = &cfg.session_validator {
         if let Err(err) = validator.validate_session(&claims).await {
+            if !required {
+                return next.run(req).await;
+            }
             return map_auth_error(err).into_response();
         }
         session_verified_statefully = true;
@@ -328,11 +352,14 @@ where
                     req.extensions_mut().insert(ctx);
                 }
                 Err(err) => {
+                    if !required {
+                        return next.run(req).await;
+                    }
                     return AppError::unauthorized_code(
                         "INVALID_TENANT_CLAIM",
                         format!("Invalid tenant claim: {err}"),
                     )
-                    .into_response()
+                    .into_response();
                 }
             }
         }
@@ -361,7 +388,22 @@ where
     T: TypedTokenService<C>,
     C: ClaimsContext + Clone + Send + Sync + 'static,
 {
-    run_typed_auth(cfg, req, next).await
+    run_typed_auth(cfg, req, next, true).await
+}
+
+/// Optional authentication middleware for public/hybrid endpoints: verifies credentials when
+/// present, degrades cleanly to anonymous (`None` in [`OptionalAuthenticated<C>`] /
+/// [`OptionalVerifiedSession<C>`]) when absent, malformed, or revoked.
+pub async fn optional_typed_auth_middleware<T, C>(
+    State(cfg): State<TypedAuthConfig<T, C>>,
+    req: Request,
+    next: Next,
+) -> Response
+where
+    T: TypedTokenService<C>,
+    C: ClaimsContext + Clone + Send + Sync + 'static,
+{
+    run_typed_auth(cfg, req, next, false).await
 }
 
 /// Verifies Bearer or Cookie tokens with any [`TypedTokenService<Claims>`] (including any
@@ -372,7 +414,7 @@ pub async fn auth_middleware<T: TypedTokenService<Claims> + 'static>(
     req: Request,
     next: Next,
 ) -> Response {
-    run_typed_auth(cfg, req, next).await
+    run_typed_auth(cfg, req, next, true).await
 }
 
 /// Axum request-parts extractor yielding verified authentication claims `C` inserted by
@@ -455,6 +497,57 @@ where
         Err(AppError::unauthorized_code(
             "MISSING_CREDENTIALS",
             "Missing verified authentication session",
+        ))
+    }
+}
+
+/// Optional Axum extractor yielding verified authentication claims `Option<C>` on public or
+/// hybrid endpoints protected by [`optional_typed_auth_middleware`].
+#[derive(Clone, Debug)]
+pub struct OptionalAuthenticated<C>(pub Option<C>);
+
+impl<C> OptionalAuthenticated<C> {
+    pub fn into_inner(self) -> Option<C> {
+        self.0
+    }
+}
+
+impl<S, C> FromRequestParts<S> for OptionalAuthenticated<C>
+where
+    S: Send + Sync,
+    C: Clone + Send + Sync + 'static,
+{
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        Ok(Self(parts.extensions.get::<C>().cloned()))
+    }
+}
+
+/// Optional Axum extractor yielding `Some(C)` only when both token verification AND stateful
+/// [`SessionValidator<C>`] / [`RevocationChecker`] validation succeeded.
+#[derive(Clone, Debug)]
+pub struct OptionalVerifiedSession<C>(pub Option<C>);
+
+impl<C> OptionalVerifiedSession<C> {
+    pub fn into_inner(self) -> Option<C> {
+        self.0
+    }
+}
+
+impl<S, C> FromRequestParts<S> for OptionalVerifiedSession<C>
+where
+    S: Send + Sync,
+    C: Clone + Send + Sync + 'static,
+{
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        Ok(Self(
+            parts
+                .extensions
+                .get::<VerifiedSessionMarker<C>>()
+                .map(|m| m.0.clone()),
         ))
     }
 }

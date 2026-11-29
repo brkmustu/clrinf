@@ -376,3 +376,56 @@ async fn concurrency_guard_keyed_limiter_and_service_builder_work() {
         .unwrap();
     assert_eq!(health.status(), StatusCode::OK);
 }
+
+#[tokio::test]
+async fn tracing_only_context_preserves_plain_errors_and_ignores_bad_headers() {
+    let app = Router::new()
+        .route(
+            "/ctx",
+            get(
+                |axum::Extension(ctx): axum::Extension<RequestContext>| async move { ctx.tenant_id },
+            ),
+        )
+        .route(
+            "/legacy-err",
+            get(|| async { (StatusCode::NOT_FOUND, "legacy-404-body") }),
+        )
+        .layer(middleware::from_fn_with_state(
+            ContextConfig::tracing_only("default-tenant"),
+            context_middleware_with,
+        ));
+
+    let bad_hdr_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/ctx")
+                .header("x-tenant-id", "bad,tenant")
+                .header("x-correlation-id", "bad corr")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_hdr_resp.status(), StatusCode::OK);
+    assert!(bad_hdr_resp.headers().get("x-tenant-id").is_none());
+    assert_eq!(
+        to_bytes(bad_hdr_resp.into_body(), 4096).await.unwrap(),
+        &b"default-tenant"[..]
+    );
+
+    let legacy_resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/legacy-err")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(legacy_resp.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        to_bytes(legacy_resp.into_body(), 4096).await.unwrap(),
+        &b"legacy-404-body"[..]
+    );
+}

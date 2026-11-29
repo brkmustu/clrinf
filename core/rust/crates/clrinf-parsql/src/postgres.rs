@@ -1,3 +1,4 @@
+use crate::outbox_schema::{OutboxSchema, SqlDialectStyle};
 use async_trait::async_trait;
 use clrinf_core::{
     crud::{CrudEntity, CrudError, CrudQuery, CrudStore, PagedResult},
@@ -42,44 +43,32 @@ pub(crate) fn is_pg_unique_violation(err: &tokio_postgres::Error) -> bool {
         .unwrap_or(false)
 }
 
-fn extract_outbox_fields(event: &Value) -> Result<(String, String, String), OutboxError> {
-    let tenant_id = event
-        .get("tenant_id")
-        .and_then(Value::as_str)
-        .ok_or_else(|| OutboxError::Other("outbox event missing string 'tenant_id'".into()))?
-        .to_string();
-    let event_id = event
-        .get("event_id")
-        .and_then(Value::as_str)
-        .ok_or_else(|| OutboxError::Other("outbox event missing string 'event_id'".into()))?
-        .to_string();
-    let payload = serde_json::to_string(event)
-        .map_err(|e| OutboxError::Other(format!("Failed to serialize outbox event: {e}")))?;
-    Ok((tenant_id, event_id, payload))
-}
-
 /// PostgreSQL [`OutboxStore`] backed by `parsql-deadpool-postgres` [`Pool`], using
 /// `FOR UPDATE SKIP LOCKED` for multi-worker claim safety and providing [`Self::append_in_tx`]
 /// for transactional writes alongside `parsql` domain mutations.
 #[derive(Clone)]
 pub struct ParsqlPostgresOutboxStore {
     pool: Pool,
-    table: String,
+    schema: OutboxSchema,
 }
 
 impl ParsqlPostgresOutboxStore {
     pub fn new(pool: Pool, table: impl Into<String>) -> Result<Self, OutboxError> {
-        let table = table.into();
-        validate_table_name(&table).map_err(OutboxError::Other)?;
-        Ok(Self { pool, table })
+        Self::with_schema(pool, OutboxSchema::default_for(table))
+    }
+
+    pub fn with_schema(pool: Pool, schema: OutboxSchema) -> Result<Self, OutboxError> {
+        schema.validate().map_err(OutboxError::Other)?;
+        Ok(Self { pool, schema })
     }
 
     pub fn pool(&self) -> &Pool {
         &self.pool
     }
 
-    pub(crate) fn table(&self) -> &str {
-        &self.table
+    #[must_use]
+    pub fn schema(&self) -> &OutboxSchema {
+        &self.schema
     }
 
     pub async fn ensure_schema(&self) -> Result<(), OutboxError> {
@@ -88,23 +77,7 @@ impl ParsqlPostgresOutboxStore {
             .get()
             .await
             .map_err(|e| OutboxError::Other(format!("PostgreSQL pool error: {e}")))?;
-        let ddl = format!(
-            "CREATE TABLE IF NOT EXISTS {table} (
-                tenant_id TEXT NOT NULL,
-                event_id TEXT NOT NULL,
-                payload TEXT NOT NULL,
-                status TEXT NOT NULL DEFAULT 'pending',
-                lease_token TEXT,
-                lease_until_ms BIGINT,
-                available_at_ms BIGINT NOT NULL,
-                attempts INTEGER NOT NULL DEFAULT 0,
-                created_at_ms BIGINT NOT NULL,
-                PRIMARY KEY (tenant_id, event_id)
-            );
-            CREATE INDEX IF NOT EXISTS idx_{table}_claim
-                ON {table}(status, available_at_ms, lease_until_ms);",
-            table = self.table
-        );
+        let ddl = self.schema.ddl_sql(SqlDialectStyle::Postgres);
         client
             .batch_execute(&ddl)
             .await
@@ -117,19 +90,29 @@ impl ParsqlPostgresOutboxStore {
         table: &str,
         event: &Value,
     ) -> Result<(), OutboxError> {
-        validate_table_name(table).map_err(OutboxError::Other)?;
-        let (tenant_id, event_id, payload) = extract_outbox_fields(event)?;
+        Self::append_in_tx_with_schema(tx, &OutboxSchema::default_for(table), event).await
+    }
+
+    /// Appends an outbox event using a custom [`OutboxSchema`] inside an active [`Transaction`].
+    pub async fn append_in_tx_with_schema(
+        tx: &Transaction<'_>,
+        schema: &OutboxSchema,
+        event: &Value,
+    ) -> Result<(), OutboxError> {
+        schema.validate().map_err(OutboxError::Other)?;
+        let fields = schema.extract_event_fields(event)?;
         let now = now_ms();
-        let sql = format!(
-            "INSERT INTO {table} (tenant_id, event_id, payload, status, available_at_ms, created_at_ms)
-             VALUES ($1, $2, $3, 'pending', $4, $4)"
-        );
-        match tx
-            .execute(&sql, &[&tenant_id, &event_id, &payload, &now])
-            .await
-        {
+        let sql = schema.insert_sql(SqlDialectStyle::Postgres);
+        let res = if let Some(ref tenant_id) = fields.tenant_id {
+            tx.execute(&sql, &[tenant_id, &fields.event_id, &fields.payload, &now])
+                .await
+        } else {
+            tx.execute(&sql, &[&fields.event_id, &fields.payload, &now])
+                .await
+        };
+        match res {
             Ok(_) => Ok(()),
-            Err(e) if is_pg_unique_violation(&e) => Err(OutboxError::Duplicate(event_id)),
+            Err(e) if is_pg_unique_violation(&e) => Err(OutboxError::Duplicate(fields.event_id)),
             Err(e) => Err(OutboxError::Other(format!(
                 "PostgreSQL outbox append failed: {e}"
             ))),
@@ -140,24 +123,28 @@ impl ParsqlPostgresOutboxStore {
 impl OutboxStore for ParsqlPostgresOutboxStore {
     fn append(&self, event: Value) -> Pin<Box<dyn Future<Output = OutboxResult<()>> + Send + '_>> {
         Box::pin(async move {
-            let (tenant_id, event_id, payload) = extract_outbox_fields(&event)?;
+            let fields = self.schema.extract_event_fields(&event)?;
             let now = now_ms();
             let client = self
                 .pool
                 .get()
                 .await
                 .map_err(|e| OutboxError::Other(format!("PostgreSQL pool error: {e}")))?;
-            let sql = format!(
-                "INSERT INTO {} (tenant_id, event_id, payload, status, available_at_ms, created_at_ms)
-                 VALUES ($1, $2, $3, 'pending', $4, $4)",
-                self.table
-            );
-            match client
-                .execute(&sql, &[&tenant_id, &event_id, &payload, &now])
-                .await
-            {
+            let sql = self.schema.insert_sql(SqlDialectStyle::Postgres);
+            let res = if let Some(ref tenant_id) = fields.tenant_id {
+                client
+                    .execute(&sql, &[tenant_id, &fields.event_id, &fields.payload, &now])
+                    .await
+            } else {
+                client
+                    .execute(&sql, &[&fields.event_id, &fields.payload, &now])
+                    .await
+            };
+            match res {
                 Ok(_) => Ok(()),
-                Err(e) if is_pg_unique_violation(&e) => Err(OutboxError::Duplicate(event_id)),
+                Err(e) if is_pg_unique_violation(&e) => {
+                    Err(OutboxError::Duplicate(fields.event_id))
+                }
                 Err(e) => Err(OutboxError::Other(format!(
                     "PostgreSQL outbox append failed: {e}"
                 ))),
@@ -188,44 +175,49 @@ impl OutboxStore for ParsqlPostgresOutboxStore {
                 .await
                 .map_err(|e| OutboxError::Other(format!("PostgreSQL transaction failed: {e}")))?;
 
-            let select_sql = format!(
-                "SELECT tenant_id, event_id, payload
-                 FROM {table}
-                 WHERE (status = 'pending' AND available_at_ms <= $1)
-                    OR (status = 'claimed' AND lease_until_ms IS NOT NULL AND lease_until_ms <= $1)
-                 ORDER BY available_at_ms ASC, created_at_ms ASC
-                 LIMIT $2
-                 FOR UPDATE SKIP LOCKED",
-                table = self.table
-            );
+            let select_sql = self
+                .schema
+                .select_claim_candidates_sql(SqlDialectStyle::Postgres, true, true);
             let rows = tx
                 .query(&select_sql, &[&now, &limit_i64])
                 .await
                 .map_err(|e| OutboxError::Other(format!("PostgreSQL outbox claim failed: {e}")))?;
 
-            let update_sql = format!(
-                "UPDATE {table}
-                 SET status = 'claimed', lease_token = $1, lease_until_ms = $2
-                 WHERE tenant_id = $3 AND event_id = $4",
-                table = self.table
-            );
+            let update_sql = self.schema.claim_update_sql(SqlDialectStyle::Postgres, false);
+            let has_tenant = self.schema.tenant_column.is_some();
             let mut out = Vec::with_capacity(rows.len());
             for row in rows {
-                let tenant_id: String = row.try_get(0).map_err(|e| {
-                    OutboxError::Other(format!("Failed to read outbox tenant_id: {e}"))
-                })?;
-                let event_id: String = row.try_get(1).map_err(|e| {
-                    OutboxError::Other(format!("Failed to read outbox event_id: {e}"))
-                })?;
-                let payload_json: String = row.try_get(2).map_err(|e| {
-                    OutboxError::Other(format!("Failed to read outbox payload: {e}"))
-                })?;
                 let token = Uuid::new_v4().to_string();
-                tx.execute(&update_sql, &[&token, &lease_until, &tenant_id, &event_id])
-                    .await
-                    .map_err(|e| {
-                        OutboxError::Other(format!("PostgreSQL outbox claim update failed: {e}"))
+                let payload_json: String = if has_tenant {
+                    let tenant_id: String = row.try_get(0).map_err(|e| {
+                        OutboxError::Other(format!("Failed to read outbox tenant_id: {e}"))
                     })?;
+                    let event_id: String = row.try_get(1).map_err(|e| {
+                        OutboxError::Other(format!("Failed to read outbox event_id: {e}"))
+                    })?;
+                    let payload_json: String = row.try_get(2).map_err(|e| {
+                        OutboxError::Other(format!("Failed to read outbox payload: {e}"))
+                    })?;
+                    tx.execute(&update_sql, &[&token, &lease_until, &tenant_id, &event_id])
+                        .await
+                        .map_err(|e| {
+                            OutboxError::Other(format!("PostgreSQL outbox claim update failed: {e}"))
+                        })?;
+                    payload_json
+                } else {
+                    let event_id: String = row.try_get(0).map_err(|e| {
+                        OutboxError::Other(format!("Failed to read outbox event_id: {e}"))
+                    })?;
+                    let payload_json: String = row.try_get(1).map_err(|e| {
+                        OutboxError::Other(format!("Failed to read outbox payload: {e}"))
+                    })?;
+                    tx.execute(&update_sql, &[&token, &lease_until, &event_id])
+                        .await
+                        .map_err(|e| {
+                            OutboxError::Other(format!("PostgreSQL outbox claim update failed: {e}"))
+                        })?;
+                    payload_json
+                };
                 let event: Value = serde_json::from_str(&payload_json).map_err(|e| {
                     OutboxError::Other(format!("Failed to decode outbox event JSON: {e}"))
                 })?;
@@ -253,15 +245,13 @@ impl OutboxStore for ParsqlPostgresOutboxStore {
                 .get()
                 .await
                 .map_err(|e| OutboxError::Other(format!("PostgreSQL pool error: {e}")))?;
-            let sql = format!(
-                "UPDATE {} SET status = 'acked'
-                 WHERE tenant_id = $1 AND event_id = $2 AND lease_token = $3 AND status = 'claimed'",
-                self.table
-            );
-            let rows = client
-                .execute(&sql, &[&tenant_id, &event_id, &token])
-                .await
-                .map_err(|e| OutboxError::Other(format!("PostgreSQL outbox ack failed: {e}")))?;
+            let sql = self.schema.ack_sql(SqlDialectStyle::Postgres);
+            let rows = if self.schema.tenant_column.is_some() {
+                client.execute(&sql, &[&tenant_id, &event_id, &token]).await
+            } else {
+                client.execute(&sql, &[&event_id, &token]).await
+            }
+            .map_err(|e| OutboxError::Other(format!("PostgreSQL outbox ack failed: {e}")))?;
             if rows == 0 {
                 return Err(OutboxError::Other(
                     "outbox lease not found or token mismatch".into(),
@@ -288,17 +278,17 @@ impl OutboxStore for ParsqlPostgresOutboxStore {
                 .get()
                 .await
                 .map_err(|e| OutboxError::Other(format!("PostgreSQL pool error: {e}")))?;
-            let sql = format!(
-                "UPDATE {}
-                 SET status = 'pending', lease_token = NULL, lease_until_ms = NULL,
-                     available_at_ms = $4, attempts = attempts + 1
-                 WHERE tenant_id = $1 AND event_id = $2 AND lease_token = $3 AND status = 'claimed'",
-                self.table
-            );
-            let rows = client
-                .execute(&sql, &[&tenant_id, &event_id, &token, &available_at])
-                .await
-                .map_err(|e| OutboxError::Other(format!("PostgreSQL outbox retry failed: {e}")))?;
+            let sql = self.schema.retry_sql(SqlDialectStyle::Postgres);
+            let rows = if self.schema.tenant_column.is_some() {
+                client
+                    .execute(&sql, &[&tenant_id, &event_id, &token, &available_at])
+                    .await
+            } else {
+                client
+                    .execute(&sql, &[&event_id, &token, &available_at])
+                    .await
+            }
+            .map_err(|e| OutboxError::Other(format!("PostgreSQL outbox retry failed: {e}")))?;
             if rows == 0 {
                 return Err(OutboxError::Other(
                     "outbox lease not found or token mismatch".into(),

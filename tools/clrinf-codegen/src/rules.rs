@@ -100,6 +100,9 @@ pub struct McpConfig {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ParsqlVerifyConfig {
+    /// Optional database/store identifier when multiple `[[parsql]]` entries are configured.
+    #[serde(default)]
+    pub name: Option<String>,
     /// Run `parsql migrate lint --strict` during full `clrinf verify`.
     #[serde(default)]
     pub migrate_lint_strict: bool,
@@ -132,6 +135,46 @@ pub struct ParsqlVerifyConfig {
     pub run_cargo_check: bool,
 }
 
+fn deserialize_parsql_configs<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Vec<ParsqlVerifyConfig>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct OneOrManyVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for OneOrManyVisitor {
+        type Value = Vec<ParsqlVerifyConfig>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a [parsql] table or an array of [[parsql]] tables")
+        }
+
+        fn visit_map<A>(self, map: A) -> std::result::Result<Self::Value, A::Error>
+        where
+            A: serde::de::MapAccess<'de>,
+        {
+            let single = ParsqlVerifyConfig::deserialize(
+                serde::de::value::MapAccessDeserializer::new(map),
+            )?;
+            Ok(vec![single])
+        }
+
+        fn visit_seq<A>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error>
+        where
+            A: serde::de::SeqAccess<'de>,
+        {
+            let mut items = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+            while let Some(item) = seq.next_element::<ParsqlVerifyConfig>()? {
+                items.push(item);
+            }
+            Ok(items)
+        }
+    }
+
+    deserializer.deserialize_any(OneOrManyVisitor)
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RulesFile {
@@ -147,8 +190,8 @@ pub struct RulesFile {
     pub agents: AgentsConfig,
     #[serde(default)]
     pub mcp: McpConfig,
-    #[serde(default)]
-    pub parsql: Option<ParsqlVerifyConfig>,
+    #[serde(default, deserialize_with = "deserialize_parsql_configs")]
+    pub parsql: Vec<ParsqlVerifyConfig>,
 }
 
 #[derive(Debug, Clone)]
@@ -186,7 +229,21 @@ impl Rules {
                 );
             }
         }
-        if let Some(parsql) = &file.parsql {
+        let mut seen_parsql_names = std::collections::BTreeSet::new();
+        for (idx, parsql) in file.parsql.iter().enumerate() {
+            if let Some(name) = &parsql.name {
+                let trimmed = name.trim();
+                if trimmed.is_empty() {
+                    bail!("{RULES_FILE}: parsql[{idx}].name cannot be empty");
+                }
+                if !seen_parsql_names.insert(trimmed.to_string()) {
+                    bail!("{RULES_FILE}: duplicate [[parsql]] name '{trimmed}'");
+                }
+            } else if file.parsql.len() > 1 {
+                bail!(
+                    "{RULES_FILE}: each [[parsql]] entry must specify a unique `name` when multiple databases are configured"
+                );
+            }
             if let Some(mode) = &parsql.schema_check {
                 if !matches!(mode.as_str(), "off" | "snapshot" | "live") {
                     bail!(
@@ -652,7 +709,8 @@ mod tests {
         )
         .unwrap();
         let loaded = Rules::load(&dir).unwrap().unwrap();
-        let parsql = loaded.file.parsql.unwrap();
+        assert_eq!(loaded.file.parsql.len(), 1);
+        let parsql = &loaded.file.parsql[0];
         assert!(parsql.migrate_lint_strict);
         assert!(parsql.migrate_validate);
         assert!(parsql.schema_drift_check);
@@ -666,6 +724,23 @@ mod tests {
             parsql.schema_snapshots,
             vec!["crates/db/parsql-schema.json"]
         );
+
+        std::fs::write(
+            dir.join(RULES_FILE),
+            "[[parsql]]\nname = \"shared\"\nschema_check = \"snapshot\"\n\n[[parsql]]\nname = \"local\"\nschema_check = \"off\"\n",
+        )
+        .unwrap();
+        let multi = Rules::load(&dir).unwrap().unwrap();
+        assert_eq!(multi.file.parsql.len(), 2);
+        assert_eq!(multi.file.parsql[0].name.as_deref(), Some("shared"));
+        assert_eq!(multi.file.parsql[1].name.as_deref(), Some("local"));
+
+        std::fs::write(
+            dir.join(RULES_FILE),
+            "[[parsql]]\nname = \"dup\"\n\n[[parsql]]\nname = \"dup\"\n",
+        )
+        .unwrap();
+        assert!(Rules::load(&dir).is_err());
 
         std::fs::write(dir.join(RULES_FILE), "[parsql]\nschema_check = \"bogus\"\n").unwrap();
         assert!(Rules::load(&dir).is_err());

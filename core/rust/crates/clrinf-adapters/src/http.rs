@@ -268,6 +268,9 @@ pub enum ContextMode {
     /// Gateway/public mode: falls back to `default_tenant` if `x-tenant-id` is absent and
     /// generates correlation/causation IDs automatically.
     Permissive { default_tenant: String },
+    /// Brownfield non-intrusive mode: extracts or generates [`RequestContext`] softly
+    /// without rejecting malformed headers (`400`) or altering existing error payloads.
+    TracingOnly { default_tenant: String },
 }
 
 /// Configuration for [`context_middleware_with`].
@@ -277,6 +280,7 @@ pub struct ContextConfig {
     pub error_format: ErrorWireFormat,
     pub propagate_headers: bool,
     pub passthrough_json_errors: bool,
+    pub passthrough_all_errors: bool,
 }
 
 impl Default for ContextConfig {
@@ -286,6 +290,7 @@ impl Default for ContextConfig {
             error_format: ErrorWireFormat::Canonical,
             propagate_headers: true,
             passthrough_json_errors: false,
+            passthrough_all_errors: false,
         }
     }
 }
@@ -304,6 +309,20 @@ impl ContextConfig {
         }
     }
 
+    /// Brownfield tracing-only configuration: attaches a [`RequestContext`] request extension
+    /// softly without propagating response headers or rewriting any existing error responses.
+    pub fn tracing_only(default_tenant: impl Into<String>) -> Self {
+        Self {
+            mode: ContextMode::TracingOnly {
+                default_tenant: default_tenant.into(),
+            },
+            error_format: ErrorWireFormat::Canonical,
+            propagate_headers: false,
+            passthrough_json_errors: true,
+            passthrough_all_errors: true,
+        }
+    }
+
     pub fn with_error_format(mut self, format: ErrorWireFormat) -> Self {
         self.error_format = format;
         self
@@ -318,6 +337,13 @@ impl ContextConfig {
     /// them into the generic HTTP error envelope (useful for custom `/health` payloads).
     pub fn with_passthrough_json_errors(mut self, enabled: bool) -> Self {
         self.passthrough_json_errors = enabled;
+        self
+    }
+
+    /// When enabled, passes all non-`AppError` `4xx`/`5xx` responses (including plain-text or
+    /// Axum extractor rejections) through unmodified for brownfield HTTP compatibility.
+    pub fn with_passthrough_all_errors(mut self, enabled: bool) -> Self {
+        self.passthrough_all_errors = enabled;
         self
     }
 }
@@ -457,6 +483,31 @@ pub async fn context_middleware_with(
                     .unwrap_or_else(|| Uuid::new_v4().to_string());
                 RequestContext::new(tenant, corr, caus)
             }),
+        ContextMode::TracingOnly { default_tenant } => {
+            let valid_part = |name: &'static str| -> Option<String> {
+                header(req.headers(), name)
+                    .ok()
+                    .flatten()
+                    .filter(|s| RequestContext::new(s, "c1", "c2").is_ok())
+            };
+            let tenant = valid_part("x-tenant-id")
+                .or_else(|| {
+                    RequestContext::root(default_tenant)
+                        .ok()
+                        .map(|c| c.tenant_id)
+                })
+                .unwrap_or_else(|| "default".to_string());
+            let corr = valid_part("x-correlation-id").unwrap_or_else(|| Uuid::new_v4().to_string());
+            let caus = valid_part("x-causation-id").unwrap_or_else(|| Uuid::new_v4().to_string());
+            Ok(RequestContext::new(tenant, corr, caus).unwrap_or_else(|_| {
+                RequestContext::new(
+                    "default",
+                    Uuid::new_v4().to_string(),
+                    Uuid::new_v4().to_string(),
+                )
+                .expect("static 'default' RequestContext is always valid")
+            }))
+        }
     };
 
     let context = match context_result {
@@ -492,10 +543,11 @@ pub async fn context_middleware_with(
             &config.error_format,
         );
     } else if response.status().is_client_error() || response.status().is_server_error() {
-        let should_preserve = response
-            .extensions_mut()
-            .remove::<PreserveErrorBody>()
-            .is_some()
+        let should_preserve = config.passthrough_all_errors
+            || response
+                .extensions_mut()
+                .remove::<PreserveErrorBody>()
+                .is_some()
             || (config.passthrough_json_errors
                 && response
                     .headers()

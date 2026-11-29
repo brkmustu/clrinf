@@ -1,6 +1,6 @@
 [package]
 name = "clrinf-adapters"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2021"
 license = "Apache-2.0"
 description = "Axum transport and persistence adapters for clrinf-core"
@@ -11,6 +11,7 @@ sqlite = ["dep:rusqlite"]
 postgres = ["dep:deadpool-postgres", "dep:tokio-postgres"]
 jwt-ed25519 = ["dep:jsonwebtoken", "dep:ring"]
 jwt-ed25519-rust-crypto = ["dep:ed25519-dalek", "dep:base64", "dep:getrandom"]
+jwt-hs256-rust-crypto = ["dep:hmac", "dep:sha2", "dep:base64"]
 
 [dependencies]
 clrinf-core = { path = "../clrinf-core" }
@@ -23,6 +24,8 @@ tokio-postgres = { version = "0.7", optional = true }
 jsonwebtoken = { version = "9.3", optional = true }
 ring = { version = "0.17", optional = true }
 ed25519-dalek = { version = "2.2", default-features = false, features = ["std"], optional = true }
+hmac = { version = "0.12", optional = true }
+sha2 = { version = "0.10", optional = true }
 base64 = { version = "0.22", optional = true }
 getrandom = { version = "0.2", optional = true }
 serde = { version = "1.0", features = ["derive"] }
