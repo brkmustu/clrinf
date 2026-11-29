@@ -149,7 +149,7 @@ impl<C> PureEd25519TokenService<C> {
     /// Generates an ephemeral in-memory Ed25519 key pair using OS randomness.
     pub fn generate_ephemeral() -> AuthResult<Self> {
         let mut seed = [0u8; 32];
-        getrandom::getrandom(&mut seed)
+        getrandom::fill(&mut seed)
             .map_err(|e| AuthError::Other(format!("Failed to sample Ed25519 entropy: {e}")))?;
         Self::from_seed(&seed)
     }

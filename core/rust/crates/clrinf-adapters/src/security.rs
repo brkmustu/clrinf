@@ -679,3 +679,400 @@ pub fn with_no_store(mut response: Response) -> Response {
 pub async fn no_store_middleware(req: Request, next: Next) -> Response {
     with_no_store(next.run(req).await)
 }
+
+/// SHA-256 hex digest of an empty request body (`""`).
+pub const EMPTY_SHA256_HEX: &str =
+    "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
+/// Normalizes an IP address by unwrapping IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`)
+/// into their canonical IPv4 form.
+pub fn normalize_ip(ip: std::net::IpAddr) -> std::net::IpAddr {
+    ip.to_canonical()
+}
+
+/// Normalizes an IP address via [`normalize_ip`] and formats it as a canonical string.
+pub fn normalize_ip_str(ip: std::net::IpAddr) -> String {
+    normalize_ip(ip).to_string()
+}
+
+/// Returns `true` when `raw` is a 64-character ASCII hexadecimal SHA-256 digest string.
+pub fn is_valid_sha256_hex(raw: &str) -> bool {
+    raw.len() == 64 && raw.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Compares two byte slices in constant time with respect to their contents when lengths match.
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    std::hint::black_box(diff) == 0
+}
+
+fn ipv4_netmask(prefix: u8) -> u32 {
+    if prefix == 0 {
+        0
+    } else {
+        u32::MAX << (32 - prefix)
+    }
+}
+
+fn ipv6_netmask(prefix: u8) -> u128 {
+    if prefix == 0 {
+        0
+    } else {
+        u128::MAX << (128 - prefix)
+    }
+}
+
+/// IPv4/IPv6 CIDR and exact-IP allowlist that canonicalizes IPv4-mapped IPv6 addresses
+/// (`::ffff:a.b.c.d`) and ignores malformed or out-of-range patterns without panicking.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CidrAllowlist {
+    v4: Vec<(u32, u32)>,
+    v6: Vec<(u128, u128)>,
+}
+
+impl CidrAllowlist {
+    /// Parses exact IPv4/IPv6 addresses and `ip/prefix` CIDR patterns, safely ignoring empty,
+    /// malformed, or out-of-range patterns.
+    pub fn from_patterns<S: AsRef<str>>(patterns: &[S]) -> Self {
+        let mut allowlist = Self::default();
+        for raw in patterns {
+            let trimmed = raw.as_ref().trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some((ip_part, prefix_part)) = trimmed.split_once('/') {
+                if prefix_part.is_empty() || !prefix_part.bytes().all(|b| b.is_ascii_digit()) {
+                    continue;
+                }
+                let Ok(prefix) = prefix_part.parse::<u8>() else {
+                    continue;
+                };
+                let Ok(ip) = ip_part.parse::<std::net::IpAddr>() else {
+                    continue;
+                };
+                match ip {
+                    std::net::IpAddr::V4(v4) if prefix <= 32 => {
+                        let mask = ipv4_netmask(prefix);
+                        allowlist.v4.push((u32::from(v4) & mask, mask));
+                    }
+                    std::net::IpAddr::V6(v6) if prefix <= 128 => {
+                        if let Some(mapped_v4) = v6.to_ipv4_mapped() {
+                            if prefix >= 96 {
+                                let mask = ipv4_netmask(prefix - 96);
+                                allowlist.v4.push((u32::from(mapped_v4) & mask, mask));
+                                continue;
+                            }
+                        }
+                        let mask = ipv6_netmask(prefix);
+                        allowlist.v6.push((u128::from(v6) & mask, mask));
+                    }
+                    _ => {}
+                }
+            } else if let Ok(ip) = trimmed.parse::<std::net::IpAddr>() {
+                match normalize_ip(ip) {
+                    std::net::IpAddr::V4(v4) => allowlist.v4.push((u32::from(v4), u32::MAX)),
+                    std::net::IpAddr::V6(v6) => allowlist.v6.push((u128::from(v6), u128::MAX)),
+                }
+            }
+        }
+        allowlist
+    }
+
+    /// Returns `true` if no valid IP or CIDR rules were configured.
+    pub fn is_empty(&self) -> bool {
+        self.v4.is_empty() && self.v6.is_empty()
+    }
+
+    /// Returns `true` if `ip` (after IPv4-mapped IPv6 canonicalization) matches any configured rule.
+    pub fn is_allowed_ip(&self, ip: std::net::IpAddr) -> bool {
+        match normalize_ip(ip) {
+            std::net::IpAddr::V4(v4) => {
+                let bits = u32::from(v4);
+                self.v4.iter().any(|&(net, mask)| (bits & mask) == net)
+            }
+            std::net::IpAddr::V6(v6) => {
+                let bits = u128::from(v6);
+                self.v6.iter().any(|&(net, mask)| (bits & mask) == net)
+            }
+        }
+    }
+
+    /// Parses `raw` as an IP address and checks [`Self::is_allowed_ip`].
+    pub fn is_allowed_str(&self, raw: &str) -> bool {
+        raw.trim()
+            .parse::<std::net::IpAddr>()
+            .map(|ip| self.is_allowed_ip(ip))
+            .unwrap_or(false)
+    }
+}
+
+#[cfg(feature = "hmac-auth")]
+mod hmac_auth_impl {
+    use super::{is_valid_sha256_hex, Arc, AuthError};
+    use clrinf_core::{
+        auth::AuthResult,
+        clock::{Clock, SystemClock},
+    };
+    use hmac::{Hmac, KeyInit, Mac};
+    use sha2::Sha256;
+    use std::fmt;
+
+    type HmacSha256 = Hmac<Sha256>;
+
+    #[derive(Clone)]
+    pub(crate) struct SecretBytes(Vec<u8>);
+
+    impl SecretBytes {
+        pub(crate) fn new(bytes: Vec<u8>) -> Self {
+            Self(bytes)
+        }
+
+        pub(crate) fn as_slice(&self) -> &[u8] {
+            &self.0
+        }
+    }
+
+    impl Drop for SecretBytes {
+        fn drop(&mut self) {
+            for b in &mut self.0 {
+                // Volatile write prevents dead-store elimination on drop without requiring `zeroize`.
+                unsafe { std::ptr::write_volatile(b, 0) };
+            }
+            std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    fn hex_encode_lower(bytes: &[u8]) -> String {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut out = String::with_capacity(bytes.len() * 2);
+        for &b in bytes {
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
+        out
+    }
+
+    fn hex_nibble(b: u8) -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    }
+
+    fn hex_decode_32(raw: &str) -> Option<[u8; 32]> {
+        let bytes = raw.as_bytes();
+        if bytes.len() != 64 {
+            return None;
+        }
+        let mut out = [0u8; 32];
+        for (dst, pair) in out.iter_mut().zip(bytes.chunks_exact(2)) {
+            let hi = hex_nibble(pair[0])?;
+            let lo = hex_nibble(pair[1])?;
+            *dst = (hi << 4) | lo;
+        }
+        Some(out)
+    }
+
+    /// Formats the canonical multi-line signing string for internal-service HMAC-SHA256 request authentication:
+    /// `{METHOD_UPPER}\n{path_and_query}\n{timestamp}\n{nonce_trimmed}\n{sha256_trimmed_lower}\n{subject_id_trimmed}`.
+    pub fn canonical_signing_string(
+        method: &str,
+        path_and_query: &str,
+        timestamp: i64,
+        nonce: &str,
+        content_sha256_hex: &str,
+        subject_id: &str,
+    ) -> String {
+        format!(
+            "{}\n{}\n{}\n{}\n{}\n{}",
+            method.trim().to_ascii_uppercase(),
+            path_and_query,
+            timestamp,
+            nonce.trim(),
+            content_sha256_hex.trim().to_ascii_lowercase(),
+            subject_id.trim(),
+        )
+    }
+
+    /// Internal-service HMAC-SHA256 request signer and verifier with configurable clock skew,
+    /// nonce constraints, and injectable [`Clock`].
+    #[derive(Clone)]
+    pub struct HmacRequestAuth {
+        secret: SecretBytes,
+        max_clock_skew_secs: i64,
+        max_nonce_len: usize,
+        clock: Arc<dyn Clock>,
+    }
+
+    impl fmt::Debug for HmacRequestAuth {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_struct("HmacRequestAuth")
+                .field("max_clock_skew_secs", &self.max_clock_skew_secs)
+                .field("max_nonce_len", &self.max_nonce_len)
+                .finish_non_exhaustive()
+        }
+    }
+
+    impl HmacRequestAuth {
+        /// Creates a new [`HmacRequestAuth`] instance using the supplied shared secret.
+        ///
+        /// Rejects empty or ASCII-whitespace-only secrets; stores non-empty secret bytes verbatim
+        /// and scrubs them on drop. Defaults to `max_clock_skew_secs = 60`, `max_nonce_len = 128`,
+        /// and [`SystemClock`].
+        pub fn new(secret: impl AsRef<[u8]>) -> AuthResult<Self> {
+            let raw = secret.as_ref();
+            if raw.is_empty() || raw.iter().all(|b| b.is_ascii_whitespace()) {
+                return Err(AuthError::Other(
+                    "HMAC request auth secret must not be empty or whitespace-only".into(),
+                ));
+            }
+            Ok(Self {
+                secret: SecretBytes::new(raw.to_vec()),
+                max_clock_skew_secs: 60,
+                max_nonce_len: 128,
+                clock: Arc::new(SystemClock),
+            })
+        }
+
+        pub fn with_max_clock_skew_secs(mut self, secs: i64) -> Self {
+            self.max_clock_skew_secs = secs;
+            self
+        }
+
+        pub fn with_max_nonce_len(mut self, len: usize) -> Self {
+            self.max_nonce_len = len;
+            self
+        }
+
+        pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+            self.clock = clock;
+            self
+        }
+
+        /// Computes the lowercase 64-char hex HMAC-SHA256 signature for [`canonical_signing_string`].
+        pub fn sign_hex(
+            &self,
+            method: &str,
+            path_and_query: &str,
+            timestamp: i64,
+            nonce: &str,
+            content_sha256_hex: &str,
+            subject_id: &str,
+        ) -> AuthResult<String> {
+            let canonical = canonical_signing_string(
+                method,
+                path_and_query,
+                timestamp,
+                nonce,
+                content_sha256_hex,
+                subject_id,
+            );
+            let mut mac = HmacSha256::new_from_slice(self.secret.as_slice())
+                .map_err(|e| AuthError::Other(format!("Invalid HMAC secret: {e}")))?;
+            mac.update(canonical.as_bytes());
+            Ok(hex_encode_lower(&mac.finalize().into_bytes()))
+        }
+
+        /// Verifies an HMAC-signed request at the explicit Unix timestamp `now_ts` (in seconds),
+        /// returning the normalized lowercase SHA-256 hex digest on success.
+        #[allow(clippy::too_many_arguments)]
+        pub fn verify_hex_at(
+            &self,
+            method: &str,
+            path_and_query: &str,
+            subject_id: &str,
+            timestamp_raw: &str,
+            nonce: &str,
+            content_sha256_raw: &str,
+            signature_hex: &str,
+            now_ts: i64,
+        ) -> AuthResult<String> {
+            let nonce_trimmed = nonce.trim();
+            if nonce_trimmed.is_empty()
+                || nonce_trimmed.len() > self.max_nonce_len
+                || nonce_trimmed
+                    .chars()
+                    .any(|c| c.is_control() || c.is_whitespace())
+            {
+                return Err(AuthError::InvalidToken("Invalid request nonce".into()));
+            }
+
+            let ts: i64 = timestamp_raw
+                .trim()
+                .parse()
+                .map_err(|_| AuthError::InvalidToken("Invalid request timestamp".into()))?;
+            if now_ts
+                .checked_sub(ts)
+                .and_then(|d| d.checked_abs())
+                .is_none_or(|d| d > self.max_clock_skew_secs)
+            {
+                return Err(AuthError::TokenExpired);
+            }
+
+            let sha_trimmed = content_sha256_raw.trim();
+            if !is_valid_sha256_hex(sha_trimmed) {
+                return Err(AuthError::InvalidToken(
+                    "Invalid content SHA-256 hex digest".into(),
+                ));
+            }
+            let sha_lower = sha_trimmed.to_ascii_lowercase();
+
+            let sig_bytes = hex_decode_32(signature_hex.trim())
+                .ok_or_else(|| AuthError::InvalidToken("Invalid request signature hex".into()))?;
+
+            let canonical = canonical_signing_string(
+                method,
+                path_and_query,
+                ts,
+                nonce_trimmed,
+                &sha_lower,
+                subject_id,
+            );
+            let mut mac = HmacSha256::new_from_slice(self.secret.as_slice())
+                .map_err(|e| AuthError::Other(format!("Invalid HMAC secret: {e}")))?;
+            mac.update(canonical.as_bytes());
+            mac.verify_slice(&sig_bytes)
+                .map_err(|_| AuthError::InvalidToken("Invalid request HMAC signature".into()))?;
+
+            Ok(sha_lower)
+        }
+
+        /// Verifies an HMAC-signed request against the configured [`Clock`], returning the
+        /// normalized lowercase SHA-256 hex digest on success.
+        #[allow(clippy::too_many_arguments)]
+        pub fn verify_hex(
+            &self,
+            method: &str,
+            path_and_query: &str,
+            subject_id: &str,
+            timestamp_raw: &str,
+            nonce: &str,
+            content_sha256_raw: &str,
+            signature_hex: &str,
+        ) -> AuthResult<String> {
+            self.verify_hex_at(
+                method,
+                path_and_query,
+                subject_id,
+                timestamp_raw,
+                nonce,
+                content_sha256_raw,
+                signature_hex,
+                self.clock.now_secs(),
+            )
+        }
+    }
+}
+
+#[cfg(feature = "jwt-hs256-rust-crypto")]
+pub(crate) use hmac_auth_impl::SecretBytes;
+#[cfg(feature = "hmac-auth")]
+pub use hmac_auth_impl::{canonical_signing_string, HmacRequestAuth};

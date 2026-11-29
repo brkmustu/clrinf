@@ -47,12 +47,15 @@ pub use postgres_idempotency::PostgresIdempotencyStore;
 #[cfg(feature = "postgres")]
 pub use postgres_outbox::PostgresOutboxStore;
 pub use runtime::{graceful_shutdown_signal, ServiceBuilder};
+#[cfg(feature = "hmac-auth")]
+pub use security::{canonical_signing_string, HmacRequestAuth};
 pub use security::{
-    apply_no_store_headers, auth_middleware, extract_bearer_or_cookie, extract_bearer_token,
-    extract_cookie_token, no_store_middleware, optional_typed_auth_middleware,
-    origin_allowlist_middleware, typed_auth_middleware, with_no_store, AuthConfig, Authenticated,
+    apply_no_store_headers, auth_middleware, constant_time_eq, extract_bearer_or_cookie,
+    extract_bearer_token, extract_cookie_token, is_valid_sha256_hex, no_store_middleware,
+    normalize_ip, normalize_ip_str, optional_typed_auth_middleware, origin_allowlist_middleware,
+    typed_auth_middleware, with_no_store, AuthConfig, Authenticated, CidrAllowlist,
     MissingOriginPolicy, OptionalAuthenticated, OptionalVerifiedSession, OriginAllowlist, SameSite,
-    SessionCookieBuilder, TypedAuthConfig, VerifiedSession,
+    SessionCookieBuilder, TypedAuthConfig, VerifiedSession, EMPTY_SHA256_HEX,
 };
 #[cfg(feature = "sqlite")]
 pub use sqlite_crud::SqliteCrudStore;

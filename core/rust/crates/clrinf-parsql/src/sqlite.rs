@@ -1,3 +1,4 @@
+use crate::idempotency_schema::{decode_claim_row, IdempotencySchema};
 use crate::outbox_schema::{OutboxSchema, SqlDialectStyle};
 use async_trait::async_trait;
 use clrinf_core::{
@@ -8,7 +9,7 @@ use clrinf_core::{
     outbox::{OutboxDelivery, OutboxError, OutboxResult, OutboxStore},
 };
 use parsql_sqlite::{AsyncSqlitePool, Connection, Transaction};
-use rusqlite::{params, ErrorCode, OptionalExtension};
+use rusqlite::{params, params_from_iter, ErrorCode, OptionalExtension};
 use serde_json::Value;
 use std::future::Future;
 use std::marker::PhantomData;
@@ -385,30 +386,16 @@ impl OutboxStore for ParsqlSqliteOutboxStore {
     }
 }
 
-fn init_idem_schema(conn: &Connection, table: &str) -> Result<(), String> {
-    validate_table_name(table)?;
-    let ddl = format!(
-        "CREATE TABLE IF NOT EXISTS {table} (
-            tenant_id TEXT NOT NULL,
-            operation TEXT NOT NULL,
-            idempotency_key TEXT NOT NULL,
-            status TEXT NOT NULL,
-            owner_token TEXT,
-            result_json TEXT,
-            expires_at_ms INTEGER,
-            updated_at_ms INTEGER NOT NULL,
-            PRIMARY KEY (tenant_id, operation, idempotency_key)
-        );
-        CREATE INDEX IF NOT EXISTS idx_{table}_expires
-            ON {table}(expires_at_ms);"
-    );
+fn init_idem_schema(conn: &Connection, schema: &IdempotencySchema) -> Result<(), String> {
+    schema.validate().map_err(|e| e.to_string())?;
+    let ddl = schema.ddl_sql(SqlDialectStyle::Sqlite);
     conn.execute_batch(&ddl)
         .map_err(|e| format!("Failed to init idempotency schema: {e}"))
 }
 
 fn sync_idem_claim(
     conn: &mut Connection,
-    table: &str,
+    schema: &IdempotencySchema,
     key: &IdempotencyKey,
     ttl_ms: Option<u64>,
 ) -> Result<IdempotencyClaim, String> {
@@ -418,55 +405,39 @@ fn sync_idem_claim(
         .transaction()
         .map_err(|e| format!("SQLite transaction failed: {e}"))?;
 
-    let cleanup_sql = format!(
-        "DELETE FROM {table}
-         WHERE tenant_id = ?1 AND operation = ?2 AND idempotency_key = ?3
-           AND expires_at_ms IS NOT NULL AND expires_at_ms <= ?4"
-    );
-    tx.execute(
-        &cleanup_sql,
-        params![key.tenant_id, key.operation, key.key, now],
-    )
-    .map_err(|e| format!("SQLite cleanup failed: {e}"))?;
+    let cleanup_sql = schema.cleanup_one_expired_sql(SqlDialectStyle::Sqlite);
+    let mut cleanup_params: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(4);
+    schema.push_sqlite_key_params(key, &mut cleanup_params);
+    cleanup_params.push(&now);
+    tx.execute(&cleanup_sql, params_from_iter(cleanup_params))
+        .map_err(|e| format!("SQLite cleanup failed: {e}"))?;
 
-    let select_sql = format!(
-        "SELECT status, result_json FROM {table}
-         WHERE tenant_id = ?1 AND operation = ?2 AND idempotency_key = ?3"
-    );
+    let select_sql = schema.select_status_sql(SqlDialectStyle::Sqlite, false);
+    let mut key_params: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(3);
+    schema.push_sqlite_key_params(key, &mut key_params);
     let existing: Option<(String, Option<String>)> = tx
-        .query_row(
-            &select_sql,
-            params![key.tenant_id, key.operation, key.key],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
+        .query_row(&select_sql, params_from_iter(key_params), |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
         .optional()
         .map_err(|e| format!("SQLite lookup failed: {e}"))?;
 
     let claim = match existing {
-        Some((status, Some(result_json))) if status == "completed" => {
-            let result: Value = serde_json::from_str(&result_json)
-                .map_err(|e| format!("Failed to decode cached result: {e}"))?;
-            IdempotencyClaim::Completed { result }
+        Some((status, result_json)) => {
+            decode_claim_row(&status, result_json).map_err(|e| e.to_string())?
         }
-        Some(_) => IdempotencyClaim::Busy,
         None => {
             let token = Uuid::new_v4().to_string();
-            let insert_sql = format!(
-                "INSERT INTO {table} (tenant_id, operation, idempotency_key, status, owner_token, expires_at_ms, updated_at_ms)
-                 VALUES (?1, ?2, ?3, 'in_flight', ?4, ?5, ?6)"
-            );
-            tx.execute(
-                &insert_sql,
-                params![
-                    key.tenant_id,
-                    key.operation,
-                    key.key,
-                    token,
-                    expires_at,
-                    now
-                ],
-            )
-            .map_err(|e| format!("SQLite claim failed: {e}"))?;
+            let insert_sql = schema.insert_in_flight_sql(SqlDialectStyle::Sqlite, false);
+            let mut insert_params: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(6);
+            schema.push_sqlite_key_params(key, &mut insert_params);
+            insert_params.push(&token);
+            insert_params.push(&expires_at);
+            if schema.updated_at_ms_column.is_some() {
+                insert_params.push(&now);
+            }
+            tx.execute(&insert_sql, params_from_iter(insert_params))
+                .map_err(|e| format!("SQLite claim failed: {e}"))?;
             IdempotencyClaim::Acquired { token }
         }
     };
@@ -479,39 +450,62 @@ fn sync_idem_claim(
 #[derive(Clone)]
 pub struct ParsqlSqliteIdempotencyStore {
     backend: SqliteBackend,
-    table: String,
+    schema: IdempotencySchema,
     ttl_ms: Option<u64>,
 }
 
 impl ParsqlSqliteIdempotencyStore {
     pub fn from_conn(conn: Arc<Mutex<Connection>>, table: &str) -> Result<Self, IdempotencyError> {
-        validate_table_name(table).map_err(IdempotencyError::Other)?;
+        Self::from_conn_with_schema(conn, IdempotencySchema::default_for(table))
+    }
+
+    pub fn from_conn_with_schema(
+        conn: Arc<Mutex<Connection>>,
+        schema: IdempotencySchema,
+    ) -> Result<Self, IdempotencyError> {
+        schema.validate()?;
         {
             let guard =
                 SqliteBackend::lock_sync(&conn, "idempotency").map_err(IdempotencyError::Other)?;
-            init_idem_schema(&guard, table).map_err(IdempotencyError::Other)?;
+            init_idem_schema(&guard, &schema).map_err(IdempotencyError::Other)?;
         }
         Ok(Self {
             backend: SqliteBackend::Sync(conn),
-            table: table.to_string(),
+            schema,
             ttl_ms: None,
         })
     }
 
     pub fn from_async_pool(pool: AsyncSqlitePool, table: &str) -> Result<Self, IdempotencyError> {
-        validate_table_name(table).map_err(IdempotencyError::Other)?;
+        Self::from_async_pool_with_schema(pool, IdempotencySchema::default_for(table))
+    }
+
+    pub fn from_async_pool_with_schema(
+        pool: AsyncSqlitePool,
+        schema: IdempotencySchema,
+    ) -> Result<Self, IdempotencyError> {
+        schema.validate()?;
         Ok(Self {
             backend: SqliteBackend::Async(pool),
-            table: table.to_string(),
+            schema,
             ttl_ms: None,
         })
     }
 
     pub fn in_memory(table: &str) -> Result<Self, IdempotencyError> {
+        Self::in_memory_with_schema(IdempotencySchema::default_for(table))
+    }
+
+    pub fn in_memory_with_schema(schema: IdempotencySchema) -> Result<Self, IdempotencyError> {
         let conn = Connection::open_in_memory().map_err(|e| {
             IdempotencyError::Other(format!("Failed to open SQLite idempotency store: {e}"))
         })?;
-        Self::from_conn(Arc::new(Mutex::new(conn)), table)
+        Self::from_conn_with_schema(Arc::new(Mutex::new(conn)), schema)
+    }
+
+    #[must_use]
+    pub fn schema(&self) -> &IdempotencySchema {
+        &self.schema
     }
 
     pub fn with_ttl_ms(mut self, ttl_ms: u64) -> Self {
@@ -520,13 +514,20 @@ impl ParsqlSqliteIdempotencyStore {
     }
 
     pub fn init_schema(conn: &Connection, table: &str) -> Result<(), IdempotencyError> {
-        init_idem_schema(conn, table).map_err(IdempotencyError::Other)
+        Self::init_schema_with_schema(conn, &IdempotencySchema::default_for(table))
+    }
+
+    pub fn init_schema_with_schema(
+        conn: &Connection,
+        schema: &IdempotencySchema,
+    ) -> Result<(), IdempotencyError> {
+        init_idem_schema(conn, schema).map_err(IdempotencyError::Other)
     }
 
     pub async fn ensure_schema(&self) -> Result<(), IdempotencyError> {
-        let table = self.table.clone();
+        let schema = self.schema.clone();
         self.backend
-            .run_with("idempotency", move |conn| init_idem_schema(conn, &table))
+            .run_with("idempotency", move |conn| init_idem_schema(conn, &schema))
             .await
             .map_err(IdempotencyError::Other)
     }
@@ -539,22 +540,16 @@ impl ParsqlSqliteIdempotencyStore {
         };
         let guard =
             SqliteBackend::lock_sync(conn, "idempotency").map_err(IdempotencyError::Other)?;
-        let sql = format!(
-            "DELETE FROM {} WHERE expires_at_ms IS NOT NULL AND expires_at_ms <= ?1",
-            self.table
-        );
+        let sql = self.schema.purge_expired_sql(SqlDialectStyle::Sqlite);
         guard
             .execute(&sql, params![now_ms()])
             .map_err(|e| IdempotencyError::Other(format!("SQLite purge failed: {e}")))
     }
 
     pub async fn purge_expired_async(&self) -> Result<usize, IdempotencyError> {
-        let table = self.table.clone();
+        let sql = self.schema.purge_expired_sql(SqlDialectStyle::Sqlite);
         self.backend
             .run_with("idempotency", move |conn| {
-                let sql = format!(
-                    "DELETE FROM {table} WHERE expires_at_ms IS NOT NULL AND expires_at_ms <= ?1"
-                );
                 conn.execute(&sql, params![now_ms()])
                     .map_err(|e| format!("SQLite purge failed: {e}"))
             })
@@ -569,12 +564,12 @@ impl IdempotencyStore for ParsqlSqliteIdempotencyStore {
         key: &IdempotencyKey,
     ) -> Pin<Box<dyn Future<Output = IdempotencyResult<IdempotencyClaim>> + Send + '_>> {
         let key = key.clone();
-        let table = self.table.clone();
+        let schema = self.schema.clone();
         let ttl_ms = self.ttl_ms;
         Box::pin(async move {
             self.backend
                 .run_with("idempotency", move |conn| {
-                    sync_idem_claim(conn, &table, &key, ttl_ms)
+                    sync_idem_claim(conn, &schema, &key, ttl_ms)
                 })
                 .await
                 .map_err(IdempotencyError::Other)
@@ -589,7 +584,7 @@ impl IdempotencyStore for ParsqlSqliteIdempotencyStore {
     ) -> Pin<Box<dyn Future<Output = IdempotencyResult<()>> + Send + '_>> {
         let key = key.clone();
         let token = token.to_owned();
-        let table = self.table.clone();
+        let schema = self.schema.clone();
         let ttl_ms = self.ttl_ms;
         Box::pin(async move {
             let now = now_ms();
@@ -600,25 +595,17 @@ impl IdempotencyStore for ParsqlSqliteIdempotencyStore {
             let rows = self
                 .backend
                 .run_with("idempotency", move |conn| {
-                    let sql = format!(
-                        "UPDATE {table}
-                         SET status = 'completed', result_json = ?4, expires_at_ms = ?5, updated_at_ms = ?6
-                         WHERE tenant_id = ?1 AND operation = ?2 AND idempotency_key = ?3
-                           AND status = 'in_flight' AND owner_token = ?7"
-                    );
-                    conn.execute(
-                        &sql,
-                        params![
-                            key.tenant_id,
-                            key.operation,
-                            key.key,
-                            result_json,
-                            expires_at,
-                            now,
-                            token
-                        ],
-                    )
-                    .map_err(|e| format!("SQLite complete failed: {e}"))
+                    let sql = schema.complete_sql(SqlDialectStyle::Sqlite);
+                    let mut params: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(7);
+                    schema.push_sqlite_key_params(&key, &mut params);
+                    params.push(&result_json);
+                    params.push(&expires_at);
+                    if schema.updated_at_ms_column.is_some() {
+                        params.push(&now);
+                    }
+                    params.push(&token);
+                    conn.execute(&sql, params_from_iter(params))
+                        .map_err(|e| format!("SQLite complete failed: {e}"))
                 })
                 .await
                 .map_err(IdempotencyError::Other)?;
@@ -636,17 +623,16 @@ impl IdempotencyStore for ParsqlSqliteIdempotencyStore {
     ) -> Pin<Box<dyn Future<Output = IdempotencyResult<()>> + Send + '_>> {
         let key = key.clone();
         let token = token.to_owned();
-        let table = self.table.clone();
+        let schema = self.schema.clone();
         Box::pin(async move {
             let rows = self
                 .backend
                 .run_with("idempotency", move |conn| {
-                    let sql = format!(
-                        "DELETE FROM {table}
-                         WHERE tenant_id = ?1 AND operation = ?2 AND idempotency_key = ?3
-                           AND status = 'in_flight' AND owner_token = ?4"
-                    );
-                    conn.execute(&sql, params![key.tenant_id, key.operation, key.key, token])
+                    let sql = schema.release_sql(SqlDialectStyle::Sqlite);
+                    let mut params: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(4);
+                    schema.push_sqlite_key_params(&key, &mut params);
+                    params.push(&token);
+                    conn.execute(&sql, params_from_iter(params))
                         .map_err(|e| format!("SQLite release failed: {e}"))
                 })
                 .await
@@ -1121,5 +1107,77 @@ mod tests {
             .unwrap();
 
         assert!(store.claim(10, 5_000).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn sqlite_idempotency_custom_schema_without_tenant_supports_full_lifecycle() {
+        let schema = IdempotencySchema::default_for("custom_idem")
+            .without_tenant_column()
+            .with_operation_column("action_name")
+            .with_key_column("req_id")
+            .with_status_column("state")
+            .with_owner_token_column("lock_tok")
+            .with_result_column("response_body")
+            .with_expires_at_ms_column("ttl_until_ms")
+            .without_updated_at_ms_column();
+        let store = ParsqlSqliteIdempotencyStore::in_memory_with_schema(schema.clone())
+            .unwrap()
+            .with_ttl_ms(60_000);
+        assert_eq!(store.schema(), &schema);
+
+        let key = IdempotencyKey {
+            tenant_id: "ignored-tenant".into(),
+            operation: "settle".into(),
+            key: "idem-1".into(),
+        };
+        let IdempotencyClaim::Acquired { token: tok1 } = store.claim(&key).await.unwrap() else {
+            panic!("expected Acquired");
+        };
+        assert!(matches!(store.claim(&key).await.unwrap(), IdempotencyClaim::Busy));
+
+        // Release with wrong token fails, right token succeeds
+        assert!(matches!(
+            store.release(&key, "wrong-token").await,
+            Err(IdempotencyError::NotOwned)
+        ));
+        store.release(&key, &tok1).await.unwrap();
+
+        // Reclaim, complete, and replay
+        let IdempotencyClaim::Acquired { token: tok2 } = store.claim(&key).await.unwrap() else {
+            panic!("expected re-Acquired after release");
+        };
+        store
+            .complete(&key, &tok2, json!({ "settled": true, "amount": 42 }))
+            .await
+            .unwrap();
+        let IdempotencyClaim::Completed { result } = store.claim(&key).await.unwrap() else {
+            panic!("expected Completed replay");
+        };
+        assert_eq!(result["settled"], true);
+        assert_eq!(result["amount"], 42);
+
+        // Single-column schema (without tenant and operation) also works end-to-end
+        let single_col = IdempotencySchema::default_for("single_col_idem")
+            .without_tenant_column()
+            .without_operation_column();
+        let single_store = ParsqlSqliteIdempotencyStore::in_memory_with_schema(single_col).unwrap();
+        let k2 = IdempotencyKey {
+            tenant_id: "t".into(),
+            operation: "op".into(),
+            key: "only-key-1".into(),
+        };
+        let IdempotencyClaim::Acquired { token: t_single } =
+            single_store.claim(&k2).await.unwrap()
+        else {
+            panic!("expected Acquired on single-col schema");
+        };
+        single_store
+            .complete(&k2, &t_single, json!({ "ok": 1 }))
+            .await
+            .unwrap();
+        assert!(matches!(
+            single_store.claim(&k2).await.unwrap(),
+            IdempotencyClaim::Completed { .. }
+        ));
     }
 }

@@ -934,3 +934,321 @@ async fn pure_hs256_token_service_and_optional_extractors_work() {
         &b"u1:j1"[..]
     );
 }
+
+#[test]
+fn cidr_allowlist_ip_normalization_and_constant_time_primitives_work() {
+    use clrinf_adapters::security::{
+        constant_time_eq, is_valid_sha256_hex, normalize_ip, normalize_ip_str, CidrAllowlist,
+        EMPTY_SHA256_HEX,
+    };
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+    // IPv4-mapped IPv6 canonicalization
+    let mapped: IpAddr = "::ffff:10.10.0.2".parse().unwrap();
+    assert_eq!(normalize_ip(mapped), IpAddr::V4(Ipv4Addr::new(10, 10, 0, 2)));
+    assert_eq!(normalize_ip_str(mapped), "10.10.0.2");
+    let pure_v6: IpAddr = "2001:db8::1".parse().unwrap();
+    assert_eq!(normalize_ip(pure_v6), pure_v6);
+    assert_eq!(normalize_ip_str(pure_v6), "2001:db8::1");
+
+    // Empty & invalid-only allowlists fail closed
+    let empty = CidrAllowlist::from_patterns(&[
+        "",
+        "   ",
+        "not-an-ip",
+        "10.0.0.1/33",
+        "10.0.0.1/abc",
+        "10.0.0.1/",
+        "/24",
+        "10.0.0.1/+24",
+        "10.0.0.1/-1",
+        "10.0.0.1/24/8",
+        "2001:db8::/129",
+    ]);
+    assert!(empty.is_empty());
+    assert!(!empty.is_allowed_str("10.0.0.1"));
+    assert!(!empty.is_allowed_ip(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))));
+
+    // Mixed valid + invalid patterns covering exact IPs, mapped IPs, /24, /32, /64, /128
+    let allowlist = CidrAllowlist::from_patterns(&[
+        " 10.20.0.0/24 ",
+        "192.168.1.50/32",
+        "::ffff:10.10.0.2",
+        "::ffff:172.16.4.0/120",
+        "2001:db8:abcd::/64",
+        "2001:db8:9999::1/128",
+        "invalid/999",
+    ]);
+    assert!(!allowlist.is_empty());
+
+    assert!(allowlist.is_allowed_str("10.20.0.42"));
+    assert!(allowlist.is_allowed_str("::ffff:10.20.0.42"));
+    assert!(!allowlist.is_allowed_str("10.20.1.42"));
+
+    assert!(allowlist.is_allowed_str("192.168.1.50"));
+    assert!(!allowlist.is_allowed_str("192.168.1.51"));
+
+    assert!(allowlist.is_allowed_str("10.10.0.2"));
+    assert!(allowlist.is_allowed_str("::ffff:10.10.0.2"));
+    assert!(!allowlist.is_allowed_str("10.10.0.3"));
+
+    assert!(allowlist.is_allowed_str("172.16.4.99"));
+    assert!(allowlist.is_allowed_str("::ffff:172.16.4.99"));
+    assert!(!allowlist.is_allowed_str("172.16.5.99"));
+
+    assert!(allowlist.is_allowed_str("2001:db8:abcd::dead:beef"));
+    assert!(!allowlist.is_allowed_str("2001:db8:abce::1"));
+
+    assert!(allowlist.is_allowed_str("2001:db8:9999::1"));
+    assert!(!allowlist.is_allowed_str("2001:db8:9999::2"));
+    assert!(!allowlist.is_allowed_str("10.20.0.1:8080"));
+    assert!(!allowlist.is_allowed_str("not-an-ip"));
+
+    // /0 edge cases (must not panic on bit shift)
+    let all_v4 = CidrAllowlist::from_patterns(&["0.0.0.0/0"]);
+    assert!(all_v4.is_allowed_ip(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))));
+    assert!(all_v4.is_allowed_str("::ffff:1.2.3.4"));
+    assert!(!all_v4.is_allowed_ip(IpAddr::V6(Ipv6Addr::LOCALHOST)));
+
+    let all_v6 = CidrAllowlist::from_patterns(&["::/0"]);
+    assert!(all_v6.is_allowed_ip(IpAddr::V6(Ipv6Addr::LOCALHOST)));
+    assert!(!all_v6.is_allowed_ip(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+
+    // SHA-256 hex validation & constant-time comparison
+    assert_eq!(EMPTY_SHA256_HEX.len(), 64);
+    assert!(is_valid_sha256_hex(EMPTY_SHA256_HEX));
+    assert!(is_valid_sha256_hex(&EMPTY_SHA256_HEX.to_ascii_uppercase()));
+    assert!(!is_valid_sha256_hex("short"));
+    assert!(!is_valid_sha256_hex(&format!("{}z", &EMPTY_SHA256_HEX[..63])));
+
+    assert!(constant_time_eq(b"secret-mac", b"secret-mac"));
+    assert!(!constant_time_eq(b"secret-mac", b"secret-mad"));
+    assert!(!constant_time_eq(b"secret-mac", b"secret"));
+}
+
+#[cfg(feature = "hmac-auth")]
+#[test]
+fn hmac_request_auth_canonical_signing_verification_and_edge_cases() {
+    use clrinf_adapters::security::{
+        canonical_signing_string, HmacRequestAuth, EMPTY_SHA256_HEX,
+    };
+    use clrinf_core::{auth::AuthError, clock::ManualClock};
+
+    assert!(HmacRequestAuth::new(b"").is_err());
+    assert!(HmacRequestAuth::new(b"   \t\n").is_err());
+
+    let canonical = canonical_signing_string(
+        "post",
+        "/internal/v1/transfers?dry_run=true",
+        1_700_000_100,
+        "  nonce-abc  ",
+        &format!("  {}  ", EMPTY_SHA256_HEX.to_ascii_uppercase()),
+        "  svc-payments  ",
+    );
+    assert_eq!(
+        canonical,
+        format!(
+            "POST\n/internal/v1/transfers?dry_run=true\n1700000100\nnonce-abc\n{EMPTY_SHA256_HEX}\nsvc-payments"
+        )
+    );
+
+    let clock = Arc::new(ManualClock::from_secs(1_700_000_100));
+    let auth = HmacRequestAuth::new(b"internal-service-shared-secret-key")
+        .unwrap()
+        .with_max_clock_skew_secs(60)
+        .with_max_nonce_len(32)
+        .with_clock(Arc::clone(&clock) as Arc<dyn clrinf_core::Clock>);
+
+    let sig = auth
+        .sign_hex(
+            "post",
+            "/internal/v1/orders?limit=10",
+            1_700_000_100,
+            "n-1001",
+            &EMPTY_SHA256_HEX.to_ascii_uppercase(),
+            "svc-billing",
+        )
+        .unwrap();
+    assert_eq!(sig.len(), 64);
+
+    // Valid at +0 and +59, valid at +60, expired at +61 and -61
+    let verified_sha = auth
+        .verify_hex(
+            "POST",
+            "/internal/v1/orders?limit=10",
+            "svc-billing",
+            "1700000100",
+            "n-1001",
+            &EMPTY_SHA256_HEX.to_ascii_uppercase(),
+            &sig,
+        )
+        .unwrap();
+    assert_eq!(verified_sha, EMPTY_SHA256_HEX);
+
+    assert!(auth
+        .verify_hex_at(
+            "POST",
+            "/internal/v1/orders?limit=10",
+            "svc-billing",
+            "1700000100",
+            "n-1001",
+            EMPTY_SHA256_HEX,
+            &sig,
+            1_700_000_159,
+        )
+        .is_ok());
+    assert!(auth
+        .verify_hex_at(
+            "POST",
+            "/internal/v1/orders?limit=10",
+            "svc-billing",
+            "1700000100",
+            "n-1001",
+            EMPTY_SHA256_HEX,
+            &sig,
+            1_700_000_160,
+        )
+        .is_ok());
+    assert!(matches!(
+        auth.verify_hex_at(
+            "POST",
+            "/internal/v1/orders?limit=10",
+            "svc-billing",
+            "1700000100",
+            "n-1001",
+            EMPTY_SHA256_HEX,
+            &sig,
+            1_700_000_161,
+        ),
+        Err(AuthError::TokenExpired)
+    ));
+    assert!(matches!(
+        auth.verify_hex_at(
+            "POST",
+            "/internal/v1/orders?limit=10",
+            "svc-billing",
+            "1700000100",
+            "n-1001",
+            EMPTY_SHA256_HEX,
+            &sig,
+            1_700_000_039,
+        ),
+        Err(AuthError::TokenExpired)
+    ));
+
+    // Tampered path -> InvalidToken
+    assert!(matches!(
+        auth.verify_hex_at(
+            "POST",
+            "/internal/v1/orders?limit=99",
+            "svc-billing",
+            "1700000100",
+            "n-1001",
+            EMPTY_SHA256_HEX,
+            &sig,
+            1_700_000_100,
+        ),
+        Err(AuthError::InvalidToken(_))
+    ));
+
+    // Wrong secret -> InvalidToken
+    let wrong = HmacRequestAuth::new(b"other-shared-secret").unwrap();
+    assert!(matches!(
+        wrong.verify_hex_at(
+            "POST",
+            "/internal/v1/orders?limit=10",
+            "svc-billing",
+            "1700000100",
+            "n-1001",
+            EMPTY_SHA256_HEX,
+            &sig,
+            1_700_000_100,
+        ),
+        Err(AuthError::InvalidToken(_))
+    ));
+
+    // Invalid timestamp, nonce, sha256, signature hex
+    assert!(matches!(
+        auth.verify_hex_at(
+            "POST",
+            "/internal/v1/orders?limit=10",
+            "svc-billing",
+            "not-a-ts",
+            "n-1001",
+            EMPTY_SHA256_HEX,
+            &sig,
+            1_700_000_100,
+        ),
+        Err(AuthError::InvalidToken(_))
+    ));
+    for bad_nonce in [
+        "",
+        "   ",
+        "bad nonce",
+        "bad\nnonce",
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", // 33 > max_nonce_len(32)
+    ] {
+        let bad_sig = auth
+            .sign_hex(
+                "POST",
+                "/internal/v1/orders?limit=10",
+                1_700_000_100,
+                bad_nonce,
+                EMPTY_SHA256_HEX,
+                "svc-billing",
+            )
+            .unwrap();
+        assert!(matches!(
+            auth.verify_hex_at(
+                "POST",
+                "/internal/v1/orders?limit=10",
+                "svc-billing",
+                "1700000100",
+                bad_nonce,
+                EMPTY_SHA256_HEX,
+                &bad_sig,
+                1_700_000_100,
+            ),
+            Err(AuthError::InvalidToken(_))
+        ));
+    }
+    assert!(matches!(
+        auth.verify_hex_at(
+            "POST",
+            "/internal/v1/orders?limit=10",
+            "svc-billing",
+            "1700000100",
+            "n-1001",
+            "deadbeef",
+            &sig,
+            1_700_000_100,
+        ),
+        Err(AuthError::InvalidToken(_))
+    ));
+    assert!(matches!(
+        auth.verify_hex_at(
+            "POST",
+            "/internal/v1/orders?limit=10",
+            "svc-billing",
+            "1700000100",
+            "n-1001",
+            EMPTY_SHA256_HEX,
+            "not-hex",
+            1_700_000_100,
+        ),
+        Err(AuthError::InvalidToken(_))
+    ));
+    assert!(matches!(
+        auth.verify_hex_at(
+            "POST",
+            "/internal/v1/orders?limit=10",
+            "svc-billing",
+            "1700000100",
+            "n-1001",
+            EMPTY_SHA256_HEX,
+            &format!("{}g", &sig[..63]),
+            1_700_000_100,
+        ),
+        Err(AuthError::InvalidToken(_))
+    ));
+}

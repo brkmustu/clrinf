@@ -8,6 +8,7 @@ use serde_json::Value;
 
 /// Placeholder style for generated SQL statements.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(feature = "postgres"), allow(dead_code))]
 pub(crate) enum SqlDialectStyle {
     /// PostgreSQL / ScramDB (`$1`, `$2`, ...).
     Postgres,
@@ -23,28 +24,37 @@ impl SqlDialectStyle {
         }
     }
 
-    fn ph(self, idx: usize) -> String {
+    pub(crate) fn ph(self, idx: usize) -> String {
         let (prefix, n) = self.placeholder(idx);
         format!("{prefix}{n}")
     }
 }
 
-/// Validates a plain SQL identifier (`[A-Za-z_][A-Za-z0-9_]*`, max 63 chars).
-pub(crate) fn validate_sql_identifier(ident: &str, kind: &str) -> Result<(), String> {
+/// Validates a plain SQL identifier (`[A-Za-z_][A-Za-z0-9_]*`, max 63 chars) with a domain label.
+pub(crate) fn validate_sql_identifier_named(
+    ident: &str,
+    domain: &str,
+    kind: &str,
+) -> Result<(), String> {
     if ident.is_empty() || ident.len() > 63 {
-        return Err(format!("Invalid outbox {kind} name '{ident}'"));
+        return Err(format!("Invalid {domain} {kind} name '{ident}'"));
     }
     let mut chars = ident.chars();
     let Some(first) = chars.next() else {
-        return Err(format!("Empty outbox {kind} name"));
+        return Err(format!("Empty {domain} {kind} name"));
     };
     if !(first.is_ascii_alphabetic() || first == '_') {
-        return Err(format!("Invalid outbox {kind} name '{ident}'"));
+        return Err(format!("Invalid {domain} {kind} name '{ident}'"));
     }
     if !chars.all(|c| c.is_ascii_alphanumeric() || c == '_') {
-        return Err(format!("Invalid outbox {kind} name '{ident}'"));
+        return Err(format!("Invalid {domain} {kind} name '{ident}'"));
     }
     Ok(())
+}
+
+/// Validates a plain SQL identifier (`[A-Za-z_][A-Za-z0-9_]*`, max 63 chars).
+pub(crate) fn validate_sql_identifier(ident: &str, kind: &str) -> Result<(), String> {
+    validate_sql_identifier_named(ident, "outbox", kind)
 }
 
 /// Extracted JSON fields prepared for an outbox `INSERT`.

@@ -5,6 +5,22 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [0.2.3] - 2026-11-29
+
+### Changed
+- **Modern RustCrypto Alignment (`clrinf-adapters`):**
+  - Updated optional RustCrypto dependencies to `ed25519-dalek 3.0`, `hmac 0.13`, `sha2 0.11`, and `getrandom 0.4` (`getrandom::fill` + `hmac::KeyInit`), resolving RustCrypto ecosystem splits (`digest 0.11` / `hmac 0.13` / `sha2 0.11`).
+  - Added the `hmac-auth` feature (`dep:hmac`, `dep:sha2`) and layered `jwt-hs256-rust-crypto` on top of `hmac-auth`.
+- **`parsql 0.6.6` Alignment (`clrinf-parsql`):**
+  - Updated `parsql-*` dependencies from `0.6.5` to `0.6.6`.
+
+### Added
+- **Brownfield Internal-Service Security Primitives (`clrinf-adapters::security`):**
+  - Always available: `normalize_ip`, `normalize_ip_str`, `CidrAllowlist` (supporting IPv4, IPv6, IPv4-mapped IPv6 `::ffff:a.b.c.d` canonicalization, `/0`, `/32`, `/128`, and safe ignoring of invalid rules), `EMPTY_SHA256_HEX`, `is_valid_sha256_hex`, and `constant_time_eq`.
+  - Under `feature = "hmac-auth"`: `canonical_signing_string` and `HmacRequestAuth` (with volatile-scrubbed secret storage, configurable clock skew & nonce length, `Clock` injection, `sign_hex`, `verify_hex_at`, and `verify_hex`).
+- **Configurable `IdempotencySchema` (`clrinf-parsql`):**
+  - Added `IdempotencySchema` (with `default_for`, `without_tenant_column`, `without_operation_column`, `without_updated_at_ms_column`, per-column builders, `validate`, and PostgreSQL/SQLite SQL builders) across `ParsqlPostgresIdempotencyStore`, `ParsqlScramDbIdempotencyStore`, and `ParsqlSqliteIdempotencyStore` (`with_schema`, `from_pool_with_schema`, `from_config_with_schema`, `from_url_with_schema`, `from_conn_with_schema`, `from_async_pool_with_schema`, `in_memory_with_schema`, and `schema()`).
+
 ## [0.2.2] - 2026-11-29
 
 ### Added

@@ -1,9 +1,10 @@
+use crate::security::SecretBytes;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use clrinf_core::{
     auth::{AuthError, AuthResult, Claims, TypedTokenService},
     clock::{Clock, SystemClock},
 };
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use serde::{de::DeserializeOwned, Serialize};
 use serde_json::{json, Value};
 use sha2::Sha256;
@@ -11,34 +12,8 @@ use std::future::Future;
 use std::marker::PhantomData;
 use std::pin::Pin;
 use std::sync::Arc;
-use zeroize_guard::SecretBytes;
 
 type HmacSha256 = Hmac<Sha256>;
-
-mod zeroize_guard {
-    #[derive(Clone)]
-    pub struct SecretBytes(Vec<u8>);
-
-    impl SecretBytes {
-        pub fn new(bytes: Vec<u8>) -> Self {
-            Self(bytes)
-        }
-
-        pub fn as_slice(&self) -> &[u8] {
-            &self.0
-        }
-    }
-
-    impl Drop for SecretBytes {
-        fn drop(&mut self) {
-            for b in &mut self.0 {
-                // Volatile write prevents dead-store elimination on drop without requiring `zeroize`.
-                unsafe { std::ptr::write_volatile(b, 0) };
-            }
-            std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
-        }
-    }
-}
 
 /// Pure-Rust HMAC-SHA256 (`HS256`) JWT issuer and verifier powered by `hmac` + `sha2` (zero `ring`
 /// or `jsonwebtoken` dependency). Supports [`Clock`] injection and implements [`TypedTokenService<C>`].

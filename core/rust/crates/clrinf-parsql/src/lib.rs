@@ -1,5 +1,6 @@
 pub mod error;
 pub mod health;
+pub mod idempotency_schema;
 pub mod observability;
 pub mod outbox_schema;
 #[cfg(feature = "postgres")]
@@ -25,6 +26,7 @@ pub use health::AsyncSqliteProbe;
 pub use health::PgPoolProbe;
 #[cfg(feature = "scramdb")]
 pub use health::ScramDbProbe;
+pub use idempotency_schema::IdempotencySchema;
 pub use observability::{observe_query, QueryObserver};
 pub use outbox_schema::OutboxSchema;
 #[cfg(feature = "postgres")]

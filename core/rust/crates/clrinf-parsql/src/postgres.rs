@@ -1,3 +1,4 @@
+use crate::idempotency_schema::{decode_claim_row, IdempotencySchema};
 use crate::outbox_schema::{OutboxSchema, SqlDialectStyle};
 use async_trait::async_trait;
 use clrinf_core::{
@@ -303,17 +304,20 @@ impl OutboxStore for ParsqlPostgresOutboxStore {
 #[derive(Clone)]
 pub struct ParsqlPostgresIdempotencyStore {
     pool: Pool,
-    table: String,
+    schema: IdempotencySchema,
     ttl_ms: Option<u64>,
 }
 
 impl ParsqlPostgresIdempotencyStore {
     pub fn new(pool: Pool, table: impl Into<String>) -> Result<Self, IdempotencyError> {
-        let table = table.into();
-        validate_table_name(&table).map_err(IdempotencyError::Other)?;
+        Self::with_schema(pool, IdempotencySchema::default_for(table))
+    }
+
+    pub fn with_schema(pool: Pool, schema: IdempotencySchema) -> Result<Self, IdempotencyError> {
+        schema.validate()?;
         Ok(Self {
             pool,
-            table,
+            schema,
             ttl_ms: None,
         })
     }
@@ -331,8 +335,9 @@ impl ParsqlPostgresIdempotencyStore {
         &self.pool
     }
 
-    pub(crate) fn table(&self) -> &str {
-        &self.table
+    #[must_use]
+    pub fn schema(&self) -> &IdempotencySchema {
+        &self.schema
     }
 
     pub async fn ensure_schema(&self) -> Result<(), IdempotencyError> {
@@ -341,22 +346,7 @@ impl ParsqlPostgresIdempotencyStore {
             .get()
             .await
             .map_err(|e| IdempotencyError::Other(format!("PostgreSQL pool error: {e}")))?;
-        let ddl = format!(
-            "CREATE TABLE IF NOT EXISTS {table} (
-                tenant_id TEXT NOT NULL,
-                operation TEXT NOT NULL,
-                idempotency_key TEXT NOT NULL,
-                status TEXT NOT NULL,
-                owner_token TEXT,
-                result_json TEXT,
-                expires_at_ms BIGINT,
-                updated_at_ms BIGINT NOT NULL,
-                PRIMARY KEY (tenant_id, operation, idempotency_key)
-            );
-            CREATE INDEX IF NOT EXISTS idx_{table}_expires
-                ON {table}(expires_at_ms);",
-            table = self.table
-        );
+        let ddl = self.schema.ddl_sql(SqlDialectStyle::Postgres);
         client.batch_execute(&ddl).await.map_err(|e| {
             IdempotencyError::Other(format!("Failed to create PG idempotency table: {e}"))
         })
@@ -368,10 +358,7 @@ impl ParsqlPostgresIdempotencyStore {
             .get()
             .await
             .map_err(|e| IdempotencyError::Other(format!("PostgreSQL pool error: {e}")))?;
-        let sql = format!(
-            "DELETE FROM {} WHERE expires_at_ms IS NOT NULL AND expires_at_ms <= $1",
-            self.table
-        );
+        let sql = self.schema.purge_expired_sql(SqlDialectStyle::Postgres);
         client
             .execute(&sql, &[&now_ms()])
             .await
@@ -400,27 +387,21 @@ impl IdempotencyStore for ParsqlPostgresIdempotencyStore {
                 IdempotencyError::Other(format!("PostgreSQL transaction failed: {e}"))
             })?;
 
-            let cleanup_sql = format!(
-                "DELETE FROM {}
-                 WHERE tenant_id = $1 AND operation = $2 AND idempotency_key = $3
-                   AND expires_at_ms IS NOT NULL AND expires_at_ms <= $4",
-                self.table
-            );
-            tx.execute(
-                &cleanup_sql,
-                &[&key.tenant_id, &key.operation, &key.key, &now],
-            )
-            .await
-            .map_err(|e| IdempotencyError::Other(format!("PostgreSQL cleanup failed: {e}")))?;
+            let cleanup_sql = self.schema.cleanup_one_expired_sql(SqlDialectStyle::Postgres);
+            let mut cleanup_params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> =
+                Vec::with_capacity(4);
+            self.schema.push_pg_key_params(&key, &mut cleanup_params);
+            cleanup_params.push(&now);
+            tx.execute(&cleanup_sql, &cleanup_params)
+                .await
+                .map_err(|e| IdempotencyError::Other(format!("PostgreSQL cleanup failed: {e}")))?;
 
-            let select_sql = format!(
-                "SELECT status, result_json FROM {}
-                 WHERE tenant_id = $1 AND operation = $2 AND idempotency_key = $3
-                 FOR UPDATE",
-                self.table
-            );
+            let select_sql = self.schema.select_status_sql(SqlDialectStyle::Postgres, true);
+            let mut key_params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> =
+                Vec::with_capacity(3);
+            self.schema.push_pg_key_params(&key, &mut key_params);
             let existing = tx
-                .query_opt(&select_sql, &[&key.tenant_id, &key.operation, &key.key])
+                .query_opt(&select_sql, &key_params)
                 .await
                 .map_err(|e| IdempotencyError::Other(format!("PostgreSQL lookup failed: {e}")))?;
 
@@ -432,38 +413,22 @@ impl IdempotencyStore for ParsqlPostgresIdempotencyStore {
                     let result_json: Option<String> = row.try_get(1).map_err(|e| {
                         IdempotencyError::Other(format!("PostgreSQL result decode failed: {e}"))
                     })?;
-                    match (status.as_str(), result_json) {
-                        ("completed", Some(raw)) => {
-                            let result: Value = serde_json::from_str(&raw).map_err(|e| {
-                                IdempotencyError::Other(format!(
-                                    "Failed to decode cached result: {e}"
-                                ))
-                            })?;
-                            IdempotencyClaim::Completed { result }
-                        }
-                        _ => IdempotencyClaim::Busy,
-                    }
+                    decode_claim_row(&status, result_json)?
                 }
                 None => {
                     let token = Uuid::new_v4().to_string();
-                    let insert_sql = format!(
-                        "INSERT INTO {} (tenant_id, operation, idempotency_key, status, owner_token, expires_at_ms, updated_at_ms)
-                         VALUES ($1, $2, $3, 'in_flight', $4, $5, $6)",
-                        self.table
-                    );
-                    tx.execute(
-                        &insert_sql,
-                        &[
-                            &key.tenant_id,
-                            &key.operation,
-                            &key.key,
-                            &token,
-                            &expires_at,
-                            &now,
-                        ],
-                    )
-                    .await
-                    .map_err(|e| {
+                    let insert_sql = self
+                        .schema
+                        .insert_in_flight_sql(SqlDialectStyle::Postgres, false);
+                    let mut insert_params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> =
+                        Vec::with_capacity(6);
+                    self.schema.push_pg_key_params(&key, &mut insert_params);
+                    insert_params.push(&token);
+                    insert_params.push(&expires_at);
+                    if self.schema.updated_at_ms_column.is_some() {
+                        insert_params.push(&now);
+                    }
+                    tx.execute(&insert_sql, &insert_params).await.map_err(|e| {
                         IdempotencyError::Other(format!("PostgreSQL claim failed: {e}"))
                     })?;
                     IdempotencyClaim::Acquired { token }
@@ -497,26 +462,18 @@ impl IdempotencyStore for ParsqlPostgresIdempotencyStore {
                 .get()
                 .await
                 .map_err(|e| IdempotencyError::Other(format!("PostgreSQL pool error: {e}")))?;
-            let sql = format!(
-                "UPDATE {}
-                 SET status = 'completed', result_json = $4, expires_at_ms = $5, updated_at_ms = $6
-                 WHERE tenant_id = $1 AND operation = $2 AND idempotency_key = $3
-                   AND status = 'in_flight' AND owner_token = $7",
-                self.table
-            );
+            let sql = self.schema.complete_sql(SqlDialectStyle::Postgres);
+            let mut params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> =
+                Vec::with_capacity(7);
+            self.schema.push_pg_key_params(&key, &mut params);
+            params.push(&result_json);
+            params.push(&expires_at);
+            if self.schema.updated_at_ms_column.is_some() {
+                params.push(&now);
+            }
+            params.push(&token);
             let rows = client
-                .execute(
-                    &sql,
-                    &[
-                        &key.tenant_id,
-                        &key.operation,
-                        &key.key,
-                        &result_json,
-                        &expires_at,
-                        &now,
-                        &token,
-                    ],
-                )
+                .execute(&sql, &params)
                 .await
                 .map_err(|e| IdempotencyError::Other(format!("PostgreSQL complete failed: {e}")))?;
             if rows == 0 {
@@ -539,14 +496,13 @@ impl IdempotencyStore for ParsqlPostgresIdempotencyStore {
                 .get()
                 .await
                 .map_err(|e| IdempotencyError::Other(format!("PostgreSQL pool error: {e}")))?;
-            let sql = format!(
-                "DELETE FROM {}
-                 WHERE tenant_id = $1 AND operation = $2 AND idempotency_key = $3
-                   AND status = 'in_flight' AND owner_token = $4",
-                self.table
-            );
+            let sql = self.schema.release_sql(SqlDialectStyle::Postgres);
+            let mut params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> =
+                Vec::with_capacity(4);
+            self.schema.push_pg_key_params(&key, &mut params);
+            params.push(&token);
             let rows = client
-                .execute(&sql, &[&key.tenant_id, &key.operation, &key.key, &token])
+                .execute(&sql, &params)
                 .await
                 .map_err(|e| IdempotencyError::Other(format!("PostgreSQL release failed: {e}")))?;
             if rows == 0 {

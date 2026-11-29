@@ -174,7 +174,7 @@ dependencies = [
 
 [[package]]
 name = "clrinf-adapters"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "async-trait",
  "axum",
@@ -188,7 +188,7 @@ dependencies = [
 
 [[package]]
 name = "clrinf-core"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "async-trait",
  "chrono",
@@ -201,7 +201,7 @@ dependencies = [
 
 [[package]]
 name = "clrinf-parsql"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "async-trait",
  "axum",
@@ -755,9 +755,9 @@ dependencies = [
 
 [[package]]
 name = "parsql-core"
-version = "0.6.5"
+version = "0.6.6"
 source = "registry+file:///home/burak/.cargo/local-registry/index"
-checksum = "a1f864a54c6cda01a7d2f2893d009c6f89ac44ccd10b021d8254b145d5d8f4c8"
+checksum = "fc81fb203a58723bf5eeeccdc840a645bb1c4ef3a20bc890c9dc6be9e6353b1e"
 dependencies = [
  "rusqlite",
  "thiserror",
@@ -766,9 +766,9 @@ dependencies = [
 
 [[package]]
 name = "parsql-deadpool-postgres"
-version = "0.6.5"
+version = "0.6.6"
 source = "registry+file:///home/burak/.cargo/local-registry/index"
-checksum = "1a3a3bb0bde420ac75ad5d52de841006a60baa866c09e9037c6cdd66104d2eb3"
+checksum = "9a0549f8d7eec050952062fcac91cb385f17d9a5e5ebd649b79162722f44b696"
 dependencies = [
  "async-trait",
  "deadpool-postgres",
@@ -779,9 +779,9 @@ dependencies = [
 
 [[package]]
 name = "parsql-macros"
-version = "0.6.5"
+version = "0.6.6"
 source = "registry+file:///home/burak/.cargo/local-registry/index"
-checksum = "ec6dee2634dc4b897f8e4e411ea97235bb02e40552750720d8e401fd290d2555"
+checksum = "091f2aa47509d2beb6fe2d1fe04980684015caa7318edceede685bea0e526289"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -790,9 +790,9 @@ dependencies = [
 
 [[package]]
 name = "parsql-scramdb"
-version = "0.6.5"
+version = "0.6.6"
 source = "registry+file:///home/burak/.cargo/local-registry/index"
-checksum = "b84345a52bc1b96af6fb515f1c27df01856845aeda2b15e049fcc99c7c722582"
+checksum = "a4590fcda7ec67ca6cbdca1b6a541d5403b219dad662e0f137e0fe29e0d87dd4"
 dependencies = [
  "async-trait",
  "deadpool-postgres",
@@ -809,9 +809,9 @@ dependencies = [
 
 [[package]]
 name = "parsql-sqlite"
-version = "0.6.5"
+version = "0.6.6"
 source = "registry+file:///home/burak/.cargo/local-registry/index"
-checksum = "fa2a5259b3ceabf96f9b644958da90e87769ce05634431d2af7860f9679682f4"
+checksum = "2d72a01df1b3b807c383189916c111e1f09ffeada0287cacf5d32fa612133206"
 dependencies = [
  "async-trait",
  "parsql-core",
@@ -822,9 +822,9 @@ dependencies = [
 
 [[package]]
 name = "parsql-tokio-postgres"
-version = "0.6.5"
+version = "0.6.6"
 source = "registry+file:///home/burak/.cargo/local-registry/index"
-checksum = "95f53eec556fe461ee49c9b1f576dffe5dd5dd057cdd23437db712b09b000a13"
+checksum = "ea8cd542189b4db76377c5874b18fe64c39b352e12c16b0c73bcfc77f34c83f3"
 dependencies = [
  "async-trait",
  "parsql-core",

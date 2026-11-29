@@ -1,4 +1,5 @@
 use crate::error::parsql_to_crud_error;
+use crate::idempotency_schema::{decode_claim_row, IdempotencySchema};
 use crate::outbox_schema::{OutboxSchema, SqlDialectStyle};
 use crate::postgres::{
     is_pg_unique_violation, now_ms, ParsqlPostgresCrudStore, ParsqlPostgresIdempotencyStore,
@@ -198,8 +199,15 @@ pub struct ParsqlScramDbIdempotencyStore {
 
 impl ParsqlScramDbIdempotencyStore {
     pub fn from_pool(pool: Pool, table: impl Into<String>) -> Result<Self, IdempotencyError> {
+        Self::from_pool_with_schema(pool, IdempotencySchema::default_for(table))
+    }
+
+    pub fn from_pool_with_schema(
+        pool: Pool,
+        schema: IdempotencySchema,
+    ) -> Result<Self, IdempotencyError> {
         Ok(Self {
-            inner: ParsqlPostgresIdempotencyStore::new(pool, table)?,
+            inner: ParsqlPostgresIdempotencyStore::with_schema(pool, schema)?,
         })
     }
 
@@ -207,13 +215,28 @@ impl ParsqlScramDbIdempotencyStore {
         config: &ScramDbConfig,
         table: impl Into<String>,
     ) -> Result<Self, IdempotencyError> {
+        Self::from_config_with_schema(config, IdempotencySchema::default_for(table))
+    }
+
+    pub fn from_config_with_schema(
+        config: &ScramDbConfig,
+        schema: IdempotencySchema,
+    ) -> Result<Self, IdempotencyError> {
+        schema.validate()?;
         let pool = create_pool(config).map_err(|e| IdempotencyError::Other(e.to_string()))?;
-        Self::from_pool(pool, table)
+        Self::from_pool_with_schema(pool, schema)
     }
 
     pub fn from_url(url: &str, table: impl Into<String>) -> Result<Self, IdempotencyError> {
+        Self::from_url_with_schema(url, IdempotencySchema::default_for(table))
+    }
+
+    pub fn from_url_with_schema(
+        url: &str,
+        schema: IdempotencySchema,
+    ) -> Result<Self, IdempotencyError> {
         let cfg = ScramDbConfig::from_url(url);
-        Self::from_config(&cfg, table)
+        Self::from_config_with_schema(&cfg, schema)
     }
 
     pub fn with_ttl_ms(mut self, ttl_ms: u64) -> Self {
@@ -223,6 +246,11 @@ impl ParsqlScramDbIdempotencyStore {
 
     pub fn pool(&self) -> &Pool {
         self.inner.pool()
+    }
+
+    #[must_use]
+    pub fn schema(&self) -> &IdempotencySchema {
+        self.inner.schema()
     }
 
     pub async fn ensure_schema(&self) -> Result<(), IdempotencyError> {
@@ -246,7 +274,7 @@ impl IdempotencyStore for ParsqlScramDbIdempotencyStore {
                 .inner
                 .ttl_ms()
                 .map(|ttl| now.saturating_add(i64::try_from(ttl).unwrap_or(i64::MAX)));
-            let table = self.inner.table();
+            let schema = self.inner.schema();
 
             let mut client = self
                 .pool()
@@ -258,48 +286,39 @@ impl IdempotencyStore for ParsqlScramDbIdempotencyStore {
                 .await
                 .map_err(|e| IdempotencyError::Other(format!("ScramDB transaction failed: {e}")))?;
 
-            let cleanup_sql = format!(
-                "DELETE FROM {table}
-                 WHERE tenant_id = $1 AND operation = $2 AND idempotency_key = $3
-                   AND expires_at_ms IS NOT NULL AND expires_at_ms <= $4"
-            );
-            tx.execute(
-                &cleanup_sql,
-                &[&key.tenant_id, &key.operation, &key.key, &now],
-            )
-            .await
-            .map_err(|e| IdempotencyError::Other(format!("ScramDB cleanup failed: {e}")))?;
+            let cleanup_sql = schema.cleanup_one_expired_sql(SqlDialectStyle::Postgres);
+            let mut cleanup_params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> =
+                Vec::with_capacity(4);
+            schema.push_pg_key_params(&key, &mut cleanup_params);
+            cleanup_params.push(&now);
+            tx.execute(&cleanup_sql, &cleanup_params)
+                .await
+                .map_err(|e| IdempotencyError::Other(format!("ScramDB cleanup failed: {e}")))?;
 
             let token = Uuid::new_v4().to_string();
-            let insert_sql = format!(
-                "INSERT INTO {table} (tenant_id, operation, idempotency_key, status, owner_token, expires_at_ms, updated_at_ms)
-                 VALUES ($1, $2, $3, 'in_flight', $4, $5, $6)
-                 ON CONFLICT (tenant_id, operation, idempotency_key) DO NOTHING"
-            );
+            let insert_sql = schema.insert_in_flight_sql(SqlDialectStyle::Postgres, true);
+            let mut insert_params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> =
+                Vec::with_capacity(6);
+            schema.push_pg_key_params(&key, &mut insert_params);
+            insert_params.push(&token);
+            insert_params.push(&expires_at);
+            if schema.updated_at_ms_column.is_some() {
+                insert_params.push(&now);
+            }
             let inserted = tx
-                .execute(
-                    &insert_sql,
-                    &[
-                        &key.tenant_id,
-                        &key.operation,
-                        &key.key,
-                        &token,
-                        &expires_at,
-                        &now,
-                    ],
-                )
+                .execute(&insert_sql, &insert_params)
                 .await
                 .map_err(|e| IdempotencyError::Other(format!("ScramDB claim failed: {e}")))?;
 
             let claim = if inserted == 1 {
                 IdempotencyClaim::Acquired { token }
             } else {
-                let select_sql = format!(
-                    "SELECT status, result_json FROM {table}
-                     WHERE tenant_id = $1 AND operation = $2 AND idempotency_key = $3"
-                );
+                let select_sql = schema.select_status_sql(SqlDialectStyle::Postgres, false);
+                let mut key_params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> =
+                    Vec::with_capacity(3);
+                schema.push_pg_key_params(&key, &mut key_params);
                 match tx
-                    .query_opt(&select_sql, &[&key.tenant_id, &key.operation, &key.key])
+                    .query_opt(&select_sql, &key_params)
                     .await
                     .map_err(|e| IdempotencyError::Other(format!("ScramDB lookup failed: {e}")))?
                 {
@@ -310,17 +329,7 @@ impl IdempotencyStore for ParsqlScramDbIdempotencyStore {
                         let result_json: Option<String> = row.try_get(1).map_err(|e| {
                             IdempotencyError::Other(format!("ScramDB result decode failed: {e}"))
                         })?;
-                        match (status.as_str(), result_json) {
-                            ("completed", Some(raw)) => {
-                                let result: Value = serde_json::from_str(&raw).map_err(|e| {
-                                    IdempotencyError::Other(format!(
-                                        "Failed to decode cached result: {e}"
-                                    ))
-                                })?;
-                                IdempotencyClaim::Completed { result }
-                            }
-                            _ => IdempotencyClaim::Busy,
-                        }
+                        decode_claim_row(&status, result_json)?
                     }
                     None => IdempotencyClaim::Busy,
                 }
@@ -530,5 +539,17 @@ mod tests {
         assert!(ParsqlScramDbCrudStore::<BranchItem>::from_url(url, "branch_items").is_ok());
 
         assert!(ParsqlScramDbCrudStore::<BranchItem>::from_url(url, "bad;table").is_err());
+
+        let custom_idem = IdempotencySchema::default_for("brownfield_idem")
+            .without_tenant_column()
+            .with_key_column("req_key")
+            .with_result_column("payload_json");
+        let idem_store =
+            ParsqlScramDbIdempotencyStore::from_url_with_schema(url, custom_idem.clone()).unwrap();
+        assert_eq!(idem_store.schema(), &custom_idem);
+
+        let dup_col_idem = IdempotencySchema::default_for("bad_idem")
+            .with_key_column("status");
+        assert!(ParsqlScramDbIdempotencyStore::from_url_with_schema(url, dup_col_idem).is_err());
     }
 }
