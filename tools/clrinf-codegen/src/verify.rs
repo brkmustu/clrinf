@@ -6,7 +6,7 @@
 //! after every agent edit.
 
 use crate::drift::{self, ServiceSource};
-use crate::rules::{self, Rules, DEFAULT_SCHEMA_DIR};
+use crate::rules::{self, ParsqlVerifyConfig, Rules, DEFAULT_SCHEMA_DIR};
 use crate::scan::load_source;
 use crate::topology::{IssueSeverity, TopologyValidator};
 use anyhow::Result;
@@ -33,7 +33,10 @@ pub struct VerifyReport {
 
 impl VerifyReport {
     pub fn errors_count(&self) -> usize {
-        self.issues.iter().filter(|i| i.severity == IssueSeverity::Error).count()
+        self.issues
+            .iter()
+            .filter(|i| i.severity == IssueSeverity::Error)
+            .count()
     }
 
     pub fn format_text(&self, errors_only: bool) -> String {
@@ -125,7 +128,9 @@ fn sarif_rule_description(code: &str) -> &str {
         "DRIFT_UNKNOWN_ANNOTATED_EVENT" => "Source annotation references an unknown event schema",
         "TOPOLOGY_DEAD_EVENT" => "Event is missing a publisher or subscriber",
         "TOPOLOGY_ORPHAN_SUBSCRIBER" => "Subscriber listens to an event with no publisher",
-        "TOPOLOGY_UPCASTER_MISSING" => "Multiple schema versions exist without a registered upcaster",
+        "TOPOLOGY_UPCASTER_MISSING" => {
+            "Multiple schema versions exist without a registered upcaster"
+        }
         "VERIFY_SCHEMA_ERROR" => "Schema loading or topology validation error",
         other => other,
     }
@@ -140,7 +145,10 @@ fn inside(file: &Path, dir: &Path) -> bool {
 
 pub fn run(root: &Path, only: Option<&[PathBuf]>) -> Result<VerifyReport> {
     let rules = Rules::load(root)?;
-    let schema_dir = rules.as_ref().map(Rules::schema_dir).unwrap_or_else(|| root.join(DEFAULT_SCHEMA_DIR));
+    let schema_dir = rules
+        .as_ref()
+        .map(Rules::schema_dir)
+        .unwrap_or_else(|| root.join(DEFAULT_SCHEMA_DIR));
     let relevant = |dir: &Path| only.is_none_or(|files| files.iter().any(|f| inside(f, dir)));
     let mut issues = Vec::new();
     let mut checks = Vec::new();
@@ -180,14 +188,22 @@ pub fn run(root: &Path, only: Option<&[PathBuf]>) -> Result<VerifyReport> {
                     continue;
                 }
                 checks.push(format!("drift:{name}"));
-                let report = drift::detect(&schema_dir, &[ServiceSource { name: name.clone(), dir: dir.clone() }])?;
+                let report = drift::detect(
+                    &schema_dir,
+                    &[ServiceSource {
+                        name: name.clone(),
+                        dir: dir.clone(),
+                    }],
+                )?;
                 for i in report.issues {
                     issues.push(VerifyIssue {
                         source: format!("drift:{name}"),
                         severity: i.severity,
                         code: i.code,
                         message: i.message,
-                        file: i.file.map(|f| format!("{}/{}", r.file.events.services[&name], f)),
+                        file: i
+                            .file
+                            .map(|f| format!("{}/{}", r.file.events.services[&name], f)),
                         line: i.line,
                     });
                 }
@@ -217,6 +233,11 @@ pub fn run(root: &Path, only: Option<&[PathBuf]>) -> Result<VerifyReport> {
                     file: Some(i.file),
                     line: Some(i.line),
                 });
+            }
+        }
+        if only.is_none() {
+            if let Some(parsql_cfg) = &r.file.parsql {
+                check_parsql(root, parsql_cfg, &mut checks, &mut issues);
             }
         }
     }
@@ -269,7 +290,138 @@ pub fn run(root: &Path, only: Option<&[PathBuf]>) -> Result<VerifyReport> {
     }
 
     let is_valid = !issues.iter().any(|i| i.severity == IssueSeverity::Error);
-    Ok(VerifyReport { is_valid, checks, issues })
+    Ok(VerifyReport {
+        is_valid,
+        checks,
+        issues,
+    })
+}
+
+fn check_parsql(
+    root: &Path,
+    cfg: &ParsqlVerifyConfig,
+    checks: &mut Vec<String>,
+    issues: &mut Vec<VerifyIssue>,
+) {
+    let schema_mode = cfg.schema_check.as_deref();
+    if schema_mode == Some("snapshot") || !cfg.schema_snapshots.is_empty() {
+        checks.push("parsql:snapshots".to_string());
+        let snapshots: Vec<&str> = if cfg.schema_snapshots.is_empty() {
+            vec!["parsql-schema.json"]
+        } else {
+            cfg.schema_snapshots.iter().map(String::as_str).collect()
+        };
+        for rel in snapshots {
+            let path = root.join(rel);
+            if !path.is_file() {
+                issues.push(VerifyIssue {
+                    source: "parsql:snapshots".into(),
+                    severity: IssueSeverity::Error,
+                    code: "PARSQL_SCHEMA_SNAPSHOT_MISSING".into(),
+                    message: format!("Missing parsql schema snapshot '{rel}'"),
+                    file: Some(rel.to_string()),
+                    line: Some(1),
+                });
+                continue;
+            }
+            match std::fs::read_to_string(&path)
+                .ok()
+                .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+            {
+                Some(json) if json.get("tables").is_some() => {}
+                Some(_) => issues.push(VerifyIssue {
+                    source: "parsql:snapshots".into(),
+                    severity: IssueSeverity::Error,
+                    code: "PARSQL_SCHEMA_SNAPSHOT_INVALID".into(),
+                    message: format!("parsql schema snapshot '{rel}' is missing a 'tables' field"),
+                    file: Some(rel.to_string()),
+                    line: Some(1),
+                }),
+                None => issues.push(VerifyIssue {
+                    source: "parsql:snapshots".into(),
+                    severity: IssueSeverity::Error,
+                    code: "PARSQL_SCHEMA_SNAPSHOT_INVALID".into(),
+                    message: format!("Failed to parse parsql schema snapshot '{rel}' as JSON"),
+                    file: Some(rel.to_string()),
+                    line: Some(1),
+                }),
+            }
+        }
+    }
+
+    if cfg.migrate_lint_strict {
+        checks.push("parsql:migrate-lint".to_string());
+        let mut cmd = std::process::Command::new("parsql");
+        cmd.arg("migrate").arg("lint").arg("--strict");
+        if let Some(dir) = &cfg.migrations_dir {
+            cmd.arg("--dir").arg(dir);
+        }
+        cmd.current_dir(root);
+        match cmd.output() {
+            Ok(out) if out.status.success() => {}
+            Ok(out) => {
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                let detail = if !stderr.is_empty() { stderr } else { stdout };
+                issues.push(VerifyIssue {
+                    source: "parsql:migrate-lint".into(),
+                    severity: IssueSeverity::Error,
+                    code: "PARSQL_MIGRATE_LINT_FAILED".into(),
+                    message: if detail.is_empty() {
+                        "`parsql migrate lint --strict` failed".into()
+                    } else {
+                        format!("`parsql migrate lint --strict` failed: {detail}")
+                    },
+                    file: cfg.migrations_dir.clone(),
+                    line: None,
+                });
+            }
+            Err(err) => issues.push(VerifyIssue {
+                source: "parsql:migrate-lint".into(),
+                severity: IssueSeverity::Error,
+                code: "PARSQL_CLI_NOT_FOUND".into(),
+                message: format!("Failed to invoke `parsql migrate lint --strict`: {err}"),
+                file: cfg.migrations_dir.clone(),
+                line: None,
+            }),
+        }
+    }
+
+    if cfg.run_cargo_check {
+        if let Some(mode @ ("snapshot" | "live")) = schema_mode {
+            checks.push("parsql:schema-check".to_string());
+            let mut cmd = std::process::Command::new("cargo");
+            cmd.arg("check");
+            if let Some(manifest) = &cfg.cargo_manifest {
+                cmd.arg("--manifest-path").arg(manifest);
+            }
+            cmd.env("PARSQL_SCHEMA_CHECK", mode).current_dir(root);
+            match cmd.output() {
+                Ok(out) if out.status.success() => {}
+                Ok(out) => {
+                    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                    issues.push(VerifyIssue {
+                        source: "parsql:schema-check".into(),
+                        severity: IssueSeverity::Error,
+                        code: "PARSQL_SCHEMA_CHECK_FAILED".into(),
+                        message: format!(
+                            "`cargo check` with PARSQL_SCHEMA_CHECK={mode} failed: {stderr}"
+                        ),
+                        file: cfg.cargo_manifest.clone(),
+                        line: None,
+                    });
+                }
+                Err(err) => issues.push(VerifyIssue {
+                    source: "parsql:schema-check".into(),
+                    severity: IssueSeverity::Error,
+                    code: "PARSQL_SCHEMA_CHECK_FAILED".into(),
+                    message: format!("Failed to invoke `cargo check`: {err}"),
+                    file: cfg.cargo_manifest.clone(),
+                    line: None,
+                }),
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -295,10 +447,17 @@ mod tests {
         // Incremental verify / hook flags hand edit of generated file
         let inc = run(&dir, Some(std::slice::from_ref(&gen_file))).unwrap();
         assert!(!inc.is_valid);
-        assert!(inc.issues.iter().any(|i| i.code == "RULE_GENERATED_FILE_MODIFIED"));
+        assert!(inc
+            .issues
+            .iter()
+            .any(|i| i.code == "RULE_GENERATED_FILE_MODIFIED"));
 
         // Opt-out via clrinf.rules.toml [generated] protect = false
-        std::fs::write(dir.join("clrinf.rules.toml"), "[generated]\nprotect = false\n").unwrap();
+        std::fs::write(
+            dir.join("clrinf.rules.toml"),
+            "[generated]\nprotect = false\n",
+        )
+        .unwrap();
         let disabled = run(&dir, Some(std::slice::from_ref(&gen_file))).unwrap();
         assert!(disabled.is_valid);
 
@@ -314,8 +473,14 @@ mod tests {
         };
         let empty_sarif = empty.to_sarif();
         assert_eq!(empty_sarif["version"], "2.1.0");
-        assert_eq!(empty_sarif["$schema"], "https://json.schemastore.org/sarif-2.1.0.json");
-        assert_eq!(empty_sarif["runs"][0]["results"].as_array().unwrap().len(), 0);
+        assert_eq!(
+            empty_sarif["$schema"],
+            "https://json.schemastore.org/sarif-2.1.0.json"
+        );
+        assert_eq!(
+            empty_sarif["runs"][0]["results"].as_array().unwrap().len(),
+            0
+        );
 
         let rep = VerifyReport {
             is_valid: false,
@@ -348,7 +513,9 @@ mod tests {
             ],
         };
         let sarif = rep.to_sarif();
-        let rules = sarif["runs"][0]["tool"]["driver"]["rules"].as_array().unwrap();
+        let rules = sarif["runs"][0]["tool"]["driver"]["rules"]
+            .as_array()
+            .unwrap();
         assert_eq!(rules.len(), 2);
         let results = sarif["runs"][0]["results"].as_array().unwrap();
         assert_eq!(results.len(), 3);
@@ -361,5 +528,50 @@ mod tests {
             1
         );
         assert!(results[2].get("locations").is_none());
+    }
+
+    #[test]
+    fn parsql_snapshot_gate_validates_on_full_verify_and_skips_incremental() {
+        let dir = std::env::temp_dir().join(format!("clrinf-verify-parsql-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        let src_file = dir.join("src/lib.rs");
+        std::fs::write(&src_file, "pub fn ok() {}\n").unwrap();
+        std::fs::write(
+            dir.join("clrinf.rules.toml"),
+            "[parsql]\nschema_check = \"snapshot\"\n",
+        )
+        .unwrap();
+
+        // Missing snapshot fails full verify
+        let missing = run(&dir, None).unwrap();
+        assert!(!missing.is_valid);
+        assert!(missing.checks.contains(&"parsql:snapshots".to_string()));
+        assert!(missing
+            .issues
+            .iter()
+            .any(|i| i.code == "PARSQL_SCHEMA_SNAPSHOT_MISSING"));
+
+        // Incremental verify skips heavy [parsql] gate
+        let incremental = run(&dir, Some(std::slice::from_ref(&src_file))).unwrap();
+        assert!(incremental.is_valid);
+        assert!(!incremental.checks.contains(&"parsql:snapshots".to_string()));
+
+        // Malformed snapshot fails with PARSQL_SCHEMA_SNAPSHOT_INVALID
+        std::fs::write(dir.join("parsql-schema.json"), "{\"wrong\": []}").unwrap();
+        let invalid = run(&dir, None).unwrap();
+        assert!(!invalid.is_valid);
+        assert!(invalid
+            .issues
+            .iter()
+            .any(|i| i.code == "PARSQL_SCHEMA_SNAPSHOT_INVALID"));
+
+        // Valid snapshot passes
+        std::fs::write(dir.join("parsql-schema.json"), "{\"tables\": {}}").unwrap();
+        let valid = run(&dir, None).unwrap();
+        assert!(valid.is_valid, "{:?}", valid.issues);
+        assert!(valid.checks.contains(&"parsql:snapshots".to_string()));
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

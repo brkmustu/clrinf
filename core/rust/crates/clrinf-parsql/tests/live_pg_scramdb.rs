@@ -55,7 +55,8 @@ async fn live_parsql_postgres_stores_roundtrip() {
     };
     use clrinf_parsql::{
         ParsqlPostgresCrudStore, ParsqlPostgresIdempotencyStore, ParsqlPostgresOutboxStore,
-        ParsqlPostgresReplayGuard, PgPoolProbe, PgUnitOfWork, ScopedRevocationChecker,
+        ParsqlPostgresReplayGuard, PgPoolProbe, PgUnitOfWork, ReplaySchema,
+        ScopedRevocationChecker,
     };
     use deadpool_postgres::{Manager, ManagerConfig, Pool, RecyclingMethod};
     use std::sync::Arc;
@@ -80,7 +81,8 @@ async fn live_parsql_postgres_stores_roundtrip() {
                 "DROP TABLE IF EXISTS parsql_live_records;
                  DROP TABLE IF EXISTS parsql_live_outbox;
                  DROP TABLE IF EXISTS parsql_live_idem;
-                 DROP TABLE IF EXISTS parsql_live_replay;",
+                 DROP TABLE IF EXISTS parsql_live_replay;
+                 DROP TABLE IF EXISTS parsql_live_jwt_rev;",
             )
             .await
             .unwrap();
@@ -251,6 +253,32 @@ async fn live_parsql_postgres_stores_roundtrip() {
         .unwrap();
     assert!(pg_replay.purge_expired().await.unwrap() >= 1);
 
+    // Unscoped seconds-based ReplaySchema (jwt_revocations style) on PostgreSQL
+    let pg_unscoped = Arc::new(
+        ParsqlPostgresReplayGuard::with_schema(
+            pool.clone(),
+            ReplaySchema::unscoped("parsql_live_jwt_rev", "jti", "expires_at"),
+        )
+        .unwrap(),
+    );
+    pg_unscoped.ensure_schema().await.unwrap();
+    assert!(pg_unscoped
+        .claim_once("_", "tx-pg-unscoped", 60_000)
+        .await
+        .unwrap());
+    assert!(!pg_unscoped
+        .claim_once("_", "tx-pg-unscoped", 60_000)
+        .await
+        .unwrap());
+    pg_unscoped
+        .revoke("_", "jti-unscoped", now_ms + 60_000)
+        .await
+        .unwrap();
+    let pg_unscoped_chk = ScopedRevocationChecker::new(Arc::clone(&pg_unscoped), "_");
+    assert!(pg_unscoped_chk.is_revoked("jti-unscoped").await.unwrap());
+    pg_unscoped.revoke("_", "jti-expired", 1000).await.unwrap();
+    assert!(pg_unscoped.purge_expired().await.unwrap() >= 1);
+
     let pg_probe = PgPoolProbe::new("postgres", pool);
     let pg_report = pg_probe.check().await;
     assert_eq!(pg_report.state, HealthState::Healthy);
@@ -268,7 +296,8 @@ async fn live_parsql_scramdb_stores_roundtrip() {
     };
     use clrinf_parsql::{
         ParsqlScramDbCrudStore, ParsqlScramDbIdempotencyStore, ParsqlScramDbOutboxStore,
-        ParsqlScramDbReplayGuard, PgUnitOfWork, ScopedRevocationChecker, ScramDbProbe,
+        ParsqlScramDbReplayGuard, PgUnitOfWork, ReplaySchema, ScopedRevocationChecker,
+        ScramDbProbe,
     };
     use std::sync::Arc;
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -289,7 +318,8 @@ async fn live_parsql_scramdb_stores_roundtrip() {
                 "DROP TABLE IF EXISTS scram_live_records;
                  DROP TABLE IF EXISTS scram_live_outbox;
                  DROP TABLE IF EXISTS scram_live_idem;
-                 DROP TABLE IF EXISTS scram_live_replay;",
+                 DROP TABLE IF EXISTS scram_live_replay;
+                 DROP TABLE IF EXISTS scram_live_jwt_rev;",
             )
             .await
             .unwrap();
@@ -508,6 +538,35 @@ async fn live_parsql_scramdb_stores_roundtrip() {
         .await
         .unwrap();
     assert!(scram_replay.purge_expired().await.unwrap() >= 1);
+
+    // 6. Unscoped seconds-based ReplaySchema (jwt_revocations style) on ScramDB
+    let scram_unscoped = Arc::new(
+        ParsqlScramDbReplayGuard::from_url_with_schema(
+            &url,
+            ReplaySchema::unscoped("scram_live_jwt_rev", "jti", "expires_at"),
+        )
+        .unwrap(),
+    );
+    scram_unscoped.ensure_schema().await.unwrap();
+    assert!(scram_unscoped
+        .claim_once("_", "tx-scram-unscoped", 60_000)
+        .await
+        .unwrap());
+    assert!(!scram_unscoped
+        .claim_once("_", "tx-scram-unscoped", 60_000)
+        .await
+        .unwrap());
+    scram_unscoped
+        .revoke("_", "jti-unscoped", now_ms + 60_000)
+        .await
+        .unwrap();
+    let scram_unscoped_chk = ScopedRevocationChecker::new(Arc::clone(&scram_unscoped), "_");
+    assert!(scram_unscoped_chk.is_revoked("jti-unscoped").await.unwrap());
+    scram_unscoped
+        .revoke("_", "jti-expired", 1000)
+        .await
+        .unwrap();
+    assert!(scram_unscoped.purge_expired().await.unwrap() >= 1);
 
     let scram_probe = ScramDbProbe::from_url("scramdb", &url).unwrap();
     let scram_report = scram_probe.check().await;

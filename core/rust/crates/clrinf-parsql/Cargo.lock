@@ -177,7 +177,7 @@ dependencies = [
 
 [[package]]
 name = "clrinf-adapters"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "async-trait",
  "axum",
@@ -190,7 +190,7 @@ dependencies = [
 
 [[package]]
 name = "clrinf-core"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "async-trait",
  "chrono",
@@ -203,7 +203,7 @@ dependencies = [
 
 [[package]]
 name = "clrinf-parsql"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "async-trait",
  "axum",

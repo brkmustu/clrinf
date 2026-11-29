@@ -5,6 +5,248 @@ use clrinf_core::{
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Timestamp and TTL storage unit used by [`ReplaySchema`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ReplayTimeUnit {
+    /// Store timestamps and TTLs as Unix epoch milliseconds (default).
+    #[default]
+    Milliseconds,
+    /// Store timestamps and TTLs as Unix epoch seconds (e.g. `expires_at BIGINT`).
+    Seconds,
+}
+
+impl ReplayTimeUnit {
+    pub fn now(&self) -> i64 {
+        let elapsed = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default();
+        match self {
+            Self::Milliseconds => i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX),
+            Self::Seconds => i64::try_from(elapsed.as_secs()).unwrap_or(i64::MAX),
+        }
+    }
+
+    pub fn ttl_from_ms(&self, ttl_ms: u64) -> i64 {
+        match self {
+            Self::Milliseconds => i64::try_from(ttl_ms).unwrap_or(i64::MAX),
+            Self::Seconds => {
+                let secs = if ttl_ms == 0 {
+                    0
+                } else {
+                    ttl_ms.div_ceil(1000)
+                };
+                i64::try_from(secs).unwrap_or(i64::MAX)
+            }
+        }
+    }
+
+    pub fn expires_at_from_ms(&self, expires_at_ms: i64) -> i64 {
+        match self {
+            Self::Milliseconds => expires_at_ms,
+            Self::Seconds => expires_at_ms.div_euclid(1000),
+        }
+    }
+}
+
+fn validate_identifier(kind: &str, name: &str) -> Result<(), String> {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return Err(format!("{kind} cannot be empty"));
+    };
+    if !(first.is_ascii_alphabetic() || first == '_')
+        || !chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        return Err(format!(
+            "Invalid SQL {kind} '{name}'; expected [a-zA-Z_][a-zA-Z0-9_]*"
+        ));
+    }
+    Ok(())
+}
+
+/// Configurable table, column, and time-unit layout for SQL-backed [`ReplayGuard`] stores.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReplaySchema {
+    pub table: String,
+    pub scope_column: Option<String>,
+    pub key_column: String,
+    pub expires_at_column: String,
+    pub updated_at_column: Option<String>,
+    pub time_unit: ReplayTimeUnit,
+}
+
+impl ReplaySchema {
+    /// Standard scoped millisecond schema:
+    /// `(scope, entry_key, expires_at_ms, updated_at_ms)` with `PRIMARY KEY (scope, entry_key)`.
+    pub fn default_for(table: impl Into<String>) -> Self {
+        Self {
+            table: table.into(),
+            scope_column: Some("scope".into()),
+            key_column: "entry_key".into(),
+            expires_at_column: "expires_at_ms".into(),
+            updated_at_column: Some("updated_at_ms".into()),
+            time_unit: ReplayTimeUnit::Milliseconds,
+        }
+    }
+
+    /// Minimal unscoped seconds schema (ideal for dedicated tables like `jwt_revocations(jti, expires_at)`
+    /// or `seen_transfers(transfer_id, expires_at)`).
+    pub fn unscoped(
+        table: impl Into<String>,
+        key_column: impl Into<String>,
+        expires_at_column: impl Into<String>,
+    ) -> Self {
+        Self {
+            table: table.into(),
+            scope_column: None,
+            key_column: key_column.into(),
+            expires_at_column: expires_at_column.into(),
+            updated_at_column: None,
+            time_unit: ReplayTimeUnit::Seconds,
+        }
+    }
+
+    pub fn with_scope_column(mut self, col: impl Into<String>) -> Self {
+        self.scope_column = Some(col.into());
+        self
+    }
+
+    pub fn without_scope_column(mut self) -> Self {
+        self.scope_column = None;
+        self
+    }
+
+    pub fn with_updated_at_column(mut self, col: impl Into<String>) -> Self {
+        self.updated_at_column = Some(col.into());
+        self
+    }
+
+    pub fn without_updated_at_column(mut self) -> Self {
+        self.updated_at_column = None;
+        self
+    }
+
+    pub fn with_time_unit(mut self, unit: ReplayTimeUnit) -> Self {
+        self.time_unit = unit;
+        self
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        validate_identifier("table name", &self.table)?;
+        if let Some(scope) = &self.scope_column {
+            validate_identifier("scope column", scope)?;
+        }
+        validate_identifier("key column", &self.key_column)?;
+        validate_identifier("expires_at column", &self.expires_at_column)?;
+        if let Some(upd) = &self.updated_at_column {
+            validate_identifier("updated_at column", upd)?;
+        }
+        Ok(())
+    }
+
+    fn pk_columns(&self) -> String {
+        match &self.scope_column {
+            Some(scope) => format!("{scope}, {}", self.key_column),
+            None => self.key_column.clone(),
+        }
+    }
+
+    pub(crate) fn ddl(&self, int_type: &str) -> String {
+        let mut cols = Vec::with_capacity(4);
+        if let Some(scope) = &self.scope_column {
+            cols.push(format!("{scope} TEXT NOT NULL"));
+        }
+        cols.push(format!("{} TEXT NOT NULL", self.key_column));
+        cols.push(format!("{} {int_type} NOT NULL", self.expires_at_column));
+        if let Some(upd) = &self.updated_at_column {
+            cols.push(format!("{upd} {int_type} NOT NULL"));
+        }
+        cols.push(format!("PRIMARY KEY ({})", self.pk_columns()));
+        format!(
+            "CREATE TABLE IF NOT EXISTS {table} (\n  {body}\n);\nCREATE INDEX IF NOT EXISTS idx_{table}_exp ON {table}({exp});",
+            table = self.table,
+            body = cols.join(",\n  "),
+            exp = self.expires_at_column
+        )
+    }
+
+    fn delete_one_expired_sql(&self, p: &str) -> String {
+        match &self.scope_column {
+            Some(scope) => format!(
+                "DELETE FROM {} WHERE {scope} = {p}1 AND {} = {p}2 AND {} <= {p}3",
+                self.table, self.key_column, self.expires_at_column
+            ),
+            None => format!(
+                "DELETE FROM {} WHERE {} = {p}1 AND {} <= {p}2",
+                self.table, self.key_column, self.expires_at_column
+            ),
+        }
+    }
+
+    fn write_sql(&self, p: &str, do_update_on_conflict: bool) -> String {
+        let mut cols = Vec::with_capacity(4);
+        let mut idx = 1usize;
+        let mut vals = Vec::with_capacity(4);
+
+        if let Some(scope) = &self.scope_column {
+            cols.push(scope.as_str());
+            vals.push(format!("{p}{idx}"));
+            idx += 1;
+        }
+        cols.push(self.key_column.as_str());
+        vals.push(format!("{p}{idx}"));
+        idx += 1;
+
+        cols.push(self.expires_at_column.as_str());
+        vals.push(format!("{p}{idx}"));
+        idx += 1;
+
+        if let Some(upd) = &self.updated_at_column {
+            cols.push(upd.as_str());
+            vals.push(format!("{p}{idx}"));
+        }
+
+        let pk = self.pk_columns();
+        let conflict = if do_update_on_conflict {
+            let mut sets = vec![format!("{0} = EXCLUDED.{0}", self.expires_at_column)];
+            if let Some(upd) = &self.updated_at_column {
+                sets.push(format!("{upd} = EXCLUDED.{upd}"));
+            }
+            format!("ON CONFLICT ({pk}) DO UPDATE SET {}", sets.join(", "))
+        } else {
+            format!("ON CONFLICT ({pk}) DO NOTHING")
+        };
+
+        format!(
+            "INSERT INTO {} ({}) VALUES ({}) {}",
+            self.table,
+            cols.join(", "),
+            vals.join(", "),
+            conflict
+        )
+    }
+
+    fn is_revoked_sql(&self, p: &str) -> String {
+        match &self.scope_column {
+            Some(scope) => format!(
+                "SELECT 1 FROM {} WHERE {scope} = {p}1 AND {} = {p}2 AND {} > {p}3 LIMIT 1",
+                self.table, self.key_column, self.expires_at_column
+            ),
+            None => format!(
+                "SELECT 1 FROM {} WHERE {} = {p}1 AND {} > {p}2 LIMIT 1",
+                self.table, self.key_column, self.expires_at_column
+            ),
+        }
+    }
+
+    fn purge_expired_sql(&self, p: &str) -> String {
+        format!(
+            "DELETE FROM {} WHERE {} <= {p}1",
+            self.table, self.expires_at_column
+        )
+    }
+}
 
 /// Adapts any [`ReplayGuard`] under a fixed `scope` (for example `"jwt_revocations"`) into
 /// [`RevocationChecker`] for [`clrinf_adapters::AuthConfig`] / [`clrinf_adapters::TypedAuthConfig`].
@@ -40,23 +282,14 @@ impl<G: ReplayGuard> RevocationChecker for ScopedRevocationChecker<G> {
 #[cfg(feature = "sqlite")]
 mod sqlite_impl {
     use super::*;
-    use crate::sqlite::{now_ms, validate_table_name, SqliteBackend};
+    use crate::sqlite::SqliteBackend;
     use parsql_sqlite::{AsyncSqlitePool, Connection};
-    use rusqlite::{params, OptionalExtension};
+    use rusqlite::{types::ToSql, OptionalExtension};
     use std::sync::Mutex;
 
-    fn init_replay_schema(conn: &Connection, table: &str) -> Result<(), String> {
-        validate_table_name(table)?;
-        let ddl = format!(
-            "CREATE TABLE IF NOT EXISTS {table} (
-                scope TEXT NOT NULL,
-                entry_key TEXT NOT NULL,
-                expires_at_ms INTEGER NOT NULL,
-                updated_at_ms INTEGER NOT NULL,
-                PRIMARY KEY (scope, entry_key)
-            );
-            CREATE INDEX IF NOT EXISTS idx_{table}_exp ON {table}(expires_at_ms);"
-        );
+    fn init_replay_schema(conn: &Connection, schema: &ReplaySchema) -> Result<(), String> {
+        schema.validate()?;
+        let ddl = schema.ddl("INTEGER");
         conn.execute_batch(&ddl)
             .map_err(|e| format!("Failed to initialize replay schema: {e}"))
     }
@@ -65,44 +298,105 @@ mod sqlite_impl {
     #[derive(Clone)]
     pub struct ParsqlSqliteReplayGuard {
         backend: SqliteBackend,
-        table: String,
+        schema: ReplaySchema,
     }
 
     impl ParsqlSqliteReplayGuard {
         pub fn from_conn(conn: Arc<Mutex<Connection>>, table: &str) -> Result<Self, ReplayError> {
-            validate_table_name(table).map_err(ReplayError::Other)?;
+            Self::from_conn_with_schema(conn, ReplaySchema::default_for(table))
+        }
+
+        pub fn from_conn_with_schema(
+            conn: Arc<Mutex<Connection>>,
+            schema: ReplaySchema,
+        ) -> Result<Self, ReplayError> {
+            schema.validate().map_err(ReplayError::Other)?;
             {
                 let guard =
                     SqliteBackend::lock_sync(&conn, "replay").map_err(ReplayError::Other)?;
-                init_replay_schema(&guard, table).map_err(ReplayError::Other)?;
+                init_replay_schema(&guard, &schema).map_err(ReplayError::Other)?;
             }
             Ok(Self {
                 backend: SqliteBackend::Sync(conn),
-                table: table.to_string(),
+                schema,
             })
         }
 
         pub fn from_async_pool(pool: AsyncSqlitePool, table: &str) -> Result<Self, ReplayError> {
-            validate_table_name(table).map_err(ReplayError::Other)?;
+            Self::from_async_pool_with_schema(pool, ReplaySchema::default_for(table))
+        }
+
+        pub fn from_async_pool_with_schema(
+            pool: AsyncSqlitePool,
+            schema: ReplaySchema,
+        ) -> Result<Self, ReplayError> {
+            schema.validate().map_err(ReplayError::Other)?;
             Ok(Self {
                 backend: SqliteBackend::Async(pool),
-                table: table.to_string(),
+                schema,
             })
         }
 
         pub fn in_memory(table: &str) -> Result<Self, ReplayError> {
+            Self::in_memory_with_schema(ReplaySchema::default_for(table))
+        }
+
+        pub fn in_memory_with_schema(schema: ReplaySchema) -> Result<Self, ReplayError> {
             let conn = Connection::open_in_memory()
                 .map_err(|e| ReplayError::Other(format!("Failed to open SQLite replay DB: {e}")))?;
-            Self::from_conn(Arc::new(Mutex::new(conn)), table)
+            Self::from_conn_with_schema(Arc::new(Mutex::new(conn)), schema)
+        }
+
+        pub fn with_time_unit(mut self, unit: ReplayTimeUnit) -> Self {
+            self.schema.time_unit = unit;
+            self
+        }
+
+        pub fn schema(&self) -> &ReplaySchema {
+            &self.schema
         }
 
         pub async fn ensure_schema(&self) -> Result<(), ReplayError> {
-            let table = self.table.clone();
+            let schema = self.schema.clone();
             self.backend
-                .run_with("replay", move |conn| init_replay_schema(conn, &table))
+                .run_with("replay", move |conn| init_replay_schema(conn, &schema))
                 .await
                 .map_err(ReplayError::Other)
         }
+    }
+
+    #[allow(clippy::ptr_arg)]
+    fn sqlite_scope_key_time_params<'a>(
+        has_scope: bool,
+        scope: &'a String,
+        key: &'a String,
+        ts: &'a i64,
+    ) -> Vec<&'a dyn ToSql> {
+        if has_scope {
+            vec![scope as &dyn ToSql, key, ts]
+        } else {
+            vec![key as &dyn ToSql, ts]
+        }
+    }
+
+    #[allow(clippy::ptr_arg)]
+    fn sqlite_write_params<'a>(
+        schema: &ReplaySchema,
+        scope: &'a String,
+        key: &'a String,
+        expires_at: &'a i64,
+        updated_at: &'a i64,
+    ) -> Vec<&'a dyn ToSql> {
+        let mut p: Vec<&dyn ToSql> = Vec::with_capacity(4);
+        if schema.scope_column.is_some() {
+            p.push(scope);
+        }
+        p.push(key);
+        p.push(expires_at);
+        if schema.updated_at_column.is_some() {
+            p.push(updated_at);
+        }
+        p
     }
 
     impl ReplayGuard for ParsqlSqliteReplayGuard {
@@ -114,26 +408,27 @@ mod sqlite_impl {
         ) -> Pin<Box<dyn Future<Output = ReplayResult<bool>> + Send + '_>> {
             let scope = scope.to_owned();
             let key = key.to_owned();
-            let table = self.table.clone();
+            let schema = self.schema.clone();
             Box::pin(async move {
-                let now = now_ms();
-                let expires_at = now.saturating_add(i64::try_from(ttl_ms).unwrap_or(i64::MAX));
+                let now = schema.time_unit.now();
+                let ttl = schema.time_unit.ttl_from_ms(ttl_ms);
+                let expires_at = now.saturating_add(ttl);
+                let del = schema.delete_one_expired_sql("?");
+                let ins = schema.write_sql("?", false);
+                let has_scope = schema.scope_column.is_some();
                 self.backend
                     .run_with("replay", move |conn| {
                         let tx = conn
                             .transaction()
                             .map_err(|e| format!("SQLite transaction failed: {e}"))?;
-                        let del = format!(
-                            "DELETE FROM {table} WHERE scope = ?1 AND entry_key = ?2 AND expires_at_ms <= ?3"
-                        );
-                        tx.execute(&del, params![scope, key, now])
+                        let del_params =
+                            sqlite_scope_key_time_params(has_scope, &scope, &key, &now);
+                        tx.execute(&del, rusqlite::params_from_iter(del_params))
                             .map_err(|e| format!("SQLite expiry cleanup failed: {e}"))?;
-                        let ins = format!(
-                            "INSERT OR IGNORE INTO {table} (scope, entry_key, expires_at_ms, updated_at_ms)
-                             VALUES (?1, ?2, ?3, ?4)"
-                        );
+                        let ins_params =
+                            sqlite_write_params(&schema, &scope, &key, &expires_at, &now);
                         let rows = tx
-                            .execute(&ins, params![scope, key, expires_at, now])
+                            .execute(&ins, rusqlite::params_from_iter(ins_params))
                             .map_err(|e| format!("SQLite claim_once failed: {e}"))?;
                         tx.commit()
                             .map_err(|e| format!("SQLite commit failed: {e}"))?;
@@ -152,19 +447,15 @@ mod sqlite_impl {
         ) -> Pin<Box<dyn Future<Output = ReplayResult<()>> + Send + '_>> {
             let scope = scope.to_owned();
             let key = key.to_owned();
-            let table = self.table.clone();
+            let schema = self.schema.clone();
             Box::pin(async move {
-                let now = now_ms();
+                let now = schema.time_unit.now();
+                let expires_at = schema.time_unit.expires_at_from_ms(expires_at_ms);
+                let sql = schema.write_sql("?", true);
                 self.backend
                     .run_with("replay", move |conn| {
-                        let sql = format!(
-                            "INSERT INTO {table} (scope, entry_key, expires_at_ms, updated_at_ms)
-                             VALUES (?1, ?2, ?3, ?4)
-                             ON CONFLICT(scope, entry_key) DO UPDATE SET
-                               expires_at_ms = excluded.expires_at_ms,
-                               updated_at_ms = excluded.updated_at_ms"
-                        );
-                        conn.execute(&sql, params![scope, key, expires_at_ms, now])
+                        let p = sqlite_write_params(&schema, &scope, &key, &expires_at, &now);
+                        conn.execute(&sql, rusqlite::params_from_iter(p))
                             .map_err(|e| format!("SQLite revoke failed: {e}"))?;
                         Ok(())
                     })
@@ -180,16 +471,16 @@ mod sqlite_impl {
         ) -> Pin<Box<dyn Future<Output = ReplayResult<bool>> + Send + '_>> {
             let scope = scope.to_owned();
             let key = key.to_owned();
-            let table = self.table.clone();
+            let schema = self.schema.clone();
             Box::pin(async move {
-                let now = now_ms();
+                let now = schema.time_unit.now();
+                let sql = schema.is_revoked_sql("?");
+                let has_scope = schema.scope_column.is_some();
                 self.backend
                     .run_with("replay", move |conn| {
-                        let sql = format!(
-                            "SELECT 1 FROM {table} WHERE scope = ?1 AND entry_key = ?2 AND expires_at_ms > ?3 LIMIT 1"
-                        );
+                        let p = sqlite_scope_key_time_params(has_scope, &scope, &key, &now);
                         let found: Option<i64> = conn
-                            .query_row(&sql, params![scope, key, now], |row| row.get(0))
+                            .query_row(&sql, rusqlite::params_from_iter(p), |row| row.get(0))
                             .optional()
                             .map_err(|e| format!("SQLite is_revoked failed: {e}"))?;
                         Ok(found.is_some())
@@ -200,14 +491,14 @@ mod sqlite_impl {
         }
 
         fn purge_expired(&self) -> Pin<Box<dyn Future<Output = ReplayResult<u64>> + Send + '_>> {
-            let table = self.table.clone();
+            let schema = self.schema.clone();
             Box::pin(async move {
-                let now = now_ms();
+                let now = schema.time_unit.now();
+                let sql = schema.purge_expired_sql("?");
                 self.backend
                     .run_with("replay", move |conn| {
-                        let sql = format!("DELETE FROM {table} WHERE expires_at_ms <= ?1");
                         let rows = conn
-                            .execute(&sql, params![now])
+                            .execute(&sql, rusqlite::params![now])
                             .map_err(|e| format!("SQLite purge failed: {e}"))?;
                         Ok(rows as u64)
                     })
@@ -225,44 +516,66 @@ pub use sqlite_impl::ParsqlSqliteReplayGuard;
 mod postgres_impl {
     use super::*;
     use parsql_deadpool_postgres::Pool;
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use tokio_postgres::types::ToSql;
 
-    fn validate_pg_table(name: &str) -> Result<(), ReplayError> {
-        let mut chars = name.chars();
-        let Some(first) = chars.next() else {
-            return Err(ReplayError::Other(
-                "PostgreSQL table name cannot be empty".into(),
-            ));
-        };
-        if !(first.is_ascii_alphabetic() || first == '_')
-            || !chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
-        {
-            return Err(ReplayError::Other(format!(
-                "Invalid PostgreSQL table name '{name}'"
-            )));
+    #[allow(clippy::ptr_arg)]
+    fn pg_scope_key_time_params<'a>(
+        has_scope: bool,
+        scope: &'a String,
+        key: &'a String,
+        ts: &'a i64,
+    ) -> Vec<&'a (dyn ToSql + Sync)> {
+        if has_scope {
+            vec![scope as &(dyn ToSql + Sync), key, ts]
+        } else {
+            vec![key as &(dyn ToSql + Sync), ts]
         }
-        Ok(())
     }
 
-    fn pg_now_ms() -> i64 {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
-            .unwrap_or(0)
+    #[allow(clippy::ptr_arg)]
+    fn pg_write_params<'a>(
+        schema: &ReplaySchema,
+        scope: &'a String,
+        key: &'a String,
+        expires_at: &'a i64,
+        updated_at: &'a i64,
+    ) -> Vec<&'a (dyn ToSql + Sync)> {
+        let mut p: Vec<&(dyn ToSql + Sync)> = Vec::with_capacity(4);
+        if schema.scope_column.is_some() {
+            p.push(scope);
+        }
+        p.push(key);
+        p.push(expires_at);
+        if schema.updated_at_column.is_some() {
+            p.push(updated_at);
+        }
+        p
     }
 
     /// PostgreSQL TTL [`ReplayGuard`] backed by `parsql-deadpool-postgres` [`Pool`].
     #[derive(Clone)]
     pub struct ParsqlPostgresReplayGuard {
         pool: Pool,
-        table: String,
+        schema: ReplaySchema,
     }
 
     impl ParsqlPostgresReplayGuard {
         pub fn new(pool: Pool, table: impl Into<String>) -> Result<Self, ReplayError> {
-            let table = table.into();
-            validate_pg_table(&table)?;
-            Ok(Self { pool, table })
+            Self::with_schema(pool, ReplaySchema::default_for(table))
+        }
+
+        pub fn with_schema(pool: Pool, schema: ReplaySchema) -> Result<Self, ReplayError> {
+            schema.validate().map_err(ReplayError::Other)?;
+            Ok(Self { pool, schema })
+        }
+
+        pub fn with_time_unit(mut self, unit: ReplayTimeUnit) -> Self {
+            self.schema.time_unit = unit;
+            self
+        }
+
+        pub fn schema(&self) -> &ReplaySchema {
+            &self.schema
         }
 
         pub fn pool(&self) -> &Pool {
@@ -275,17 +588,7 @@ mod postgres_impl {
                 .get()
                 .await
                 .map_err(|e| ReplayError::Unavailable(e.to_string()))?;
-            let ddl = format!(
-                "CREATE TABLE IF NOT EXISTS {table} (
-                    scope TEXT NOT NULL,
-                    entry_key TEXT NOT NULL,
-                    expires_at_ms BIGINT NOT NULL,
-                    updated_at_ms BIGINT NOT NULL,
-                    PRIMARY KEY (scope, entry_key)
-                );
-                CREATE INDEX IF NOT EXISTS idx_{table}_exp ON {table}(expires_at_ms);",
-                table = self.table
-            );
+            let ddl = self.schema.ddl("BIGINT");
             client
                 .batch_execute(&ddl)
                 .await
@@ -303,8 +606,9 @@ mod postgres_impl {
             let scope = scope.to_owned();
             let key = key.to_owned();
             Box::pin(async move {
-                let now = pg_now_ms();
-                let expires_at = now.saturating_add(i64::try_from(ttl_ms).unwrap_or(i64::MAX));
+                let now = self.schema.time_unit.now();
+                let ttl = self.schema.time_unit.ttl_from_ms(ttl_ms);
+                let expires_at = now.saturating_add(ttl);
                 let mut client = self
                     .pool
                     .get()
@@ -314,21 +618,20 @@ mod postgres_impl {
                     .transaction()
                     .await
                     .map_err(|e| ReplayError::Other(e.to_string()))?;
-                let del = format!(
-                    "DELETE FROM {} WHERE scope = $1 AND entry_key = $2 AND expires_at_ms <= $3",
-                    self.table
+                let del = self.schema.delete_one_expired_sql("$");
+                let del_params = pg_scope_key_time_params(
+                    self.schema.scope_column.is_some(),
+                    &scope,
+                    &key,
+                    &now,
                 );
-                tx.execute(&del, &[&scope, &key, &now])
+                tx.execute(&del, &del_params)
                     .await
                     .map_err(|e| ReplayError::Other(e.to_string()))?;
-                let ins = format!(
-                    "INSERT INTO {} (scope, entry_key, expires_at_ms, updated_at_ms)
-                     VALUES ($1, $2, $3, $4)
-                     ON CONFLICT (scope, entry_key) DO NOTHING",
-                    self.table
-                );
+                let ins = self.schema.write_sql("$", false);
+                let ins_params = pg_write_params(&self.schema, &scope, &key, &expires_at, &now);
                 let rows = tx
-                    .execute(&ins, &[&scope, &key, &expires_at, &now])
+                    .execute(&ins, &ins_params)
                     .await
                     .map_err(|e| ReplayError::Other(e.to_string()))?;
                 tx.commit()
@@ -347,22 +650,17 @@ mod postgres_impl {
             let scope = scope.to_owned();
             let key = key.to_owned();
             Box::pin(async move {
-                let now = pg_now_ms();
+                let now = self.schema.time_unit.now();
+                let expires_at = self.schema.time_unit.expires_at_from_ms(expires_at_ms);
                 let client = self
                     .pool
                     .get()
                     .await
                     .map_err(|e| ReplayError::Unavailable(e.to_string()))?;
-                let sql = format!(
-                    "INSERT INTO {} (scope, entry_key, expires_at_ms, updated_at_ms)
-                     VALUES ($1, $2, $3, $4)
-                     ON CONFLICT (scope, entry_key) DO UPDATE SET
-                       expires_at_ms = EXCLUDED.expires_at_ms,
-                       updated_at_ms = EXCLUDED.updated_at_ms",
-                    self.table
-                );
+                let sql = self.schema.write_sql("$", true);
+                let params = pg_write_params(&self.schema, &scope, &key, &expires_at, &now);
                 client
-                    .execute(&sql, &[&scope, &key, &expires_at_ms, &now])
+                    .execute(&sql, &params)
                     .await
                     .map_err(|e| ReplayError::Other(e.to_string()))?;
                 Ok(())
@@ -377,18 +675,21 @@ mod postgres_impl {
             let scope = scope.to_owned();
             let key = key.to_owned();
             Box::pin(async move {
-                let now = pg_now_ms();
+                let now = self.schema.time_unit.now();
                 let client = self
                     .pool
                     .get()
                     .await
                     .map_err(|e| ReplayError::Unavailable(e.to_string()))?;
-                let sql = format!(
-                    "SELECT 1 FROM {} WHERE scope = $1 AND entry_key = $2 AND expires_at_ms > $3 LIMIT 1",
-                    self.table
+                let sql = self.schema.is_revoked_sql("$");
+                let params = pg_scope_key_time_params(
+                    self.schema.scope_column.is_some(),
+                    &scope,
+                    &key,
+                    &now,
                 );
                 let found = client
-                    .query_opt(&sql, &[&scope, &key, &now])
+                    .query_opt(&sql, &params)
                     .await
                     .map_err(|e| ReplayError::Other(e.to_string()))?;
                 Ok(found.is_some())
@@ -397,13 +698,13 @@ mod postgres_impl {
 
         fn purge_expired(&self) -> Pin<Box<dyn Future<Output = ReplayResult<u64>> + Send + '_>> {
             Box::pin(async move {
-                let now = pg_now_ms();
+                let now = self.schema.time_unit.now();
                 let client = self
                     .pool
                     .get()
                     .await
                     .map_err(|e| ReplayError::Unavailable(e.to_string()))?;
-                let sql = format!("DELETE FROM {} WHERE expires_at_ms <= $1", self.table);
+                let sql = self.schema.purge_expired_sql("$");
                 client
                     .execute(&sql, &[&now])
                     .await
@@ -430,8 +731,15 @@ mod scramdb_impl {
 
     impl ParsqlScramDbReplayGuard {
         pub fn from_pool(pool: Pool, table: impl Into<String>) -> Result<Self, ReplayError> {
+            Self::from_pool_with_schema(pool, ReplaySchema::default_for(table))
+        }
+
+        pub fn from_pool_with_schema(
+            pool: Pool,
+            schema: ReplaySchema,
+        ) -> Result<Self, ReplayError> {
             Ok(Self {
-                inner: ParsqlPostgresReplayGuard::new(pool, table)?,
+                inner: ParsqlPostgresReplayGuard::with_schema(pool, schema)?,
             })
         }
 
@@ -439,12 +747,32 @@ mod scramdb_impl {
             config: &ScramDbConfig,
             table: impl Into<String>,
         ) -> Result<Self, ReplayError> {
+            Self::from_config_with_schema(config, ReplaySchema::default_for(table))
+        }
+
+        pub fn from_config_with_schema(
+            config: &ScramDbConfig,
+            schema: ReplaySchema,
+        ) -> Result<Self, ReplayError> {
             let pool = create_pool(config).map_err(|e| ReplayError::Unavailable(e.to_string()))?;
-            Self::from_pool(pool, table)
+            Self::from_pool_with_schema(pool, schema)
         }
 
         pub fn from_url(url: &str, table: impl Into<String>) -> Result<Self, ReplayError> {
-            Self::from_config(&ScramDbConfig::from_url(url), table)
+            Self::from_url_with_schema(url, ReplaySchema::default_for(table))
+        }
+
+        pub fn from_url_with_schema(url: &str, schema: ReplaySchema) -> Result<Self, ReplayError> {
+            Self::from_config_with_schema(&ScramDbConfig::from_url(url), schema)
+        }
+
+        pub fn with_time_unit(mut self, unit: ReplayTimeUnit) -> Self {
+            self.inner = self.inner.with_time_unit(unit);
+            self
+        }
+
+        pub fn schema(&self) -> &ReplaySchema {
+            self.inner.schema()
         }
 
         pub fn pool(&self) -> &Pool {
@@ -515,5 +843,47 @@ mod tests {
 
         guard.revoke("jwt", "jti-old", 0).await.unwrap();
         assert!(guard.purge_expired().await.unwrap() >= 1);
+    }
+
+    #[tokio::test]
+    async fn sqlite_unscoped_seconds_schema_works_for_jwt_revocations() {
+        let pool = AsyncSqlitePool::open_in_memory().await.unwrap();
+        let schema = ReplaySchema::unscoped("jwt_revocations", "jti", "expires_at");
+        let guard = Arc::new(
+            ParsqlSqliteReplayGuard::from_async_pool_with_schema(pool.clone(), schema).unwrap(),
+        );
+        guard.ensure_schema().await.unwrap();
+
+        assert!(guard
+            .claim_once("ignored", "nonce-1", 60_000)
+            .await
+            .unwrap());
+        assert!(!guard
+            .claim_once("ignored", "nonce-1", 60_000)
+            .await
+            .unwrap());
+
+        let future_ms = ReplayTimeUnit::Milliseconds.now() + 60_000;
+        guard.revoke("ignored", "jti-1", future_ms).await.unwrap();
+        let checker = ScopedRevocationChecker::new(Arc::clone(&guard), "jwt_revocations");
+        assert!(checker.is_revoked("jti-1").await.unwrap());
+
+        // Verify stored timestamp is in Unix seconds rather than milliseconds
+        let stored: i64 = pool
+            .interact(|conn| {
+                conn.query_row(
+                    "SELECT expires_at FROM jwt_revocations WHERE jti = 'jti-1'",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(|e| parsql_core::error::ParsqlError::Database(e.to_string()))
+            })
+            .await
+            .unwrap();
+        assert_eq!(stored, future_ms.div_euclid(1000));
+
+        guard.revoke("ignored", "jti-expired", 1000).await.unwrap();
+        assert!(guard.purge_expired().await.unwrap() >= 1);
+        assert!(!guard.is_revoked("ignored", "jti-expired").await.unwrap());
     }
 }

@@ -10,8 +10,8 @@ pub mod sqlite;
 pub mod uow;
 
 pub use error::{
-    parsql_to_app_error, parsql_to_app_error_detailed, parsql_to_crud_error, ParsqlErrorMapper,
-    ParsqlResultExt,
+    parsql_to_app_error, parsql_to_app_error_detailed, parsql_to_crud_error, ParsqlErrorBuilder,
+    ParsqlErrorExt, ParsqlErrorMapper, ParsqlResultExt,
 };
 #[cfg(feature = "sqlite")]
 pub use health::AsyncSqliteProbe;
@@ -29,7 +29,7 @@ pub use replay::ParsqlPostgresReplayGuard;
 pub use replay::ParsqlScramDbReplayGuard;
 #[cfg(feature = "sqlite")]
 pub use replay::ParsqlSqliteReplayGuard;
-pub use replay::ScopedRevocationChecker;
+pub use replay::{ReplaySchema, ReplayTimeUnit, ScopedRevocationChecker};
 #[cfg(feature = "scramdb")]
 pub use scramdb::{
     ParsqlScramDbCrudStore, ParsqlScramDbIdempotencyStore, ParsqlScramDbOutboxStore, ScramDbConfig,

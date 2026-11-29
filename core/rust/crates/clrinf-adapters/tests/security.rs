@@ -317,3 +317,229 @@ async fn bearer_extraction_handles_multibyte_utf8_safely_and_cswsh_policy_works(
         &b"custom-t"[..]
     );
 }
+
+#[tokio::test]
+async fn validate_headers_rejects_multiple_origins_and_authenticated_extractor_works() {
+    use axum::http::HeaderMap;
+    use clrinf_adapters::{
+        typed_auth_middleware, Authenticated, MissingOriginPolicy, TypedAuthConfig,
+    };
+    use clrinf_core::auth::{AuthResult, ClaimsContext, TypedTokenService};
+
+    let allowlist = OriginAllowlist::new(["https://trusted.local"])
+        .with_missing_origin_policy(MissingOriginPolicy::AllowOnlyWithBearerAndNoCookie);
+
+    let mut multi_headers = HeaderMap::new();
+    multi_headers.append("origin", "https://trusted.local".parse().unwrap());
+    multi_headers.append("origin", "https://evil.local".parse().unwrap());
+    let multi_err = allowlist.validate_headers(&multi_headers).unwrap_err();
+    assert_eq!(multi_err.status(), StatusCode::FORBIDDEN);
+
+    let mut bad_headers = HeaderMap::new();
+    bad_headers.insert("origin", "https://evil.local".parse().unwrap());
+    assert_eq!(
+        allowlist
+            .validate_headers(&bad_headers)
+            .unwrap_err()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    let mut good_headers = HeaderMap::new();
+    good_headers.insert("origin", "https://trusted.local/".parse().unwrap());
+    assert!(allowlist.validate_headers(&good_headers).is_ok());
+
+    let mut bearer_headers = HeaderMap::new();
+    bearer_headers.insert("authorization", "Bearer ok".parse().unwrap());
+    assert!(allowlist.validate_headers(&bearer_headers).is_ok());
+
+    // Authenticated<C> extractor present vs missing
+    #[derive(Clone)]
+    struct CustomClaims {
+        sub: String,
+    }
+    impl ClaimsContext for CustomClaims {}
+    struct StaticVerifier;
+    impl TypedTokenService<CustomClaims> for StaticVerifier {
+        fn verify_claims(
+            &self,
+            token: &str,
+        ) -> Pin<Box<dyn Future<Output = AuthResult<CustomClaims>> + Send + '_>> {
+            let sub = token.to_owned();
+            Box::pin(async move { Ok(CustomClaims { sub }) })
+        }
+    }
+
+    let authed_route = Router::new()
+        .route(
+            "/who",
+            get(|Authenticated(claims): Authenticated<CustomClaims>| async move { claims.sub }),
+        )
+        .layer(middleware::from_fn_with_state(
+            TypedAuthConfig::new(Arc::new(StaticVerifier)),
+            typed_auth_middleware,
+        ));
+
+    let ok = authed_route
+        .oneshot(
+            Request::builder()
+                .uri("/who")
+                .header("authorization", "Bearer alice")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), StatusCode::OK);
+    assert_eq!(to_bytes(ok.into_body(), 4096).await.unwrap(), &b"alice"[..]);
+
+    let missing_route = Router::new().route(
+        "/who",
+        get(|Authenticated(claims): Authenticated<CustomClaims>| async move { claims.sub }),
+    );
+    let missing = missing_route
+        .oneshot(Request::builder().uri("/who").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[cfg(feature = "jwt-ed25519")]
+#[tokio::test]
+async fn ed25519_token_service_end_to_end_with_typed_auth_and_revocation() {
+    use clrinf_adapters::{
+        typed_auth_middleware, Authenticated, Ed25519TokenService, TypedAuthConfig,
+    };
+    use clrinf_core::auth::{AuthError, ClaimsContext, RevocationChecker};
+    use serde::{Deserialize, Serialize};
+
+    #[derive(Clone, Debug, Serialize, Deserialize)]
+    struct JwtCustomClaims {
+        sub: String,
+        tenant_id: String,
+        jti: String,
+        exp: usize,
+        iat: usize,
+    }
+
+    impl ClaimsContext for JwtCustomClaims {
+        fn tenant_id(&self) -> Option<&str> {
+            Some(&self.tenant_id)
+        }
+
+        fn token_id(&self) -> Option<&str> {
+            Some(&self.jti)
+        }
+    }
+
+    let seed = [7u8; 32];
+    let issuer = Ed25519TokenService::<JwtCustomClaims>::from_seed(&seed)
+        .unwrap()
+        .with_kid("k1")
+        .with_issuer("clrinf-auth");
+    let pub_bytes = issuer.public_key_der().unwrap().to_vec();
+    assert_eq!(pub_bytes.len(), 32);
+
+    let verifier = Arc::new(
+        Ed25519TokenService::<JwtCustomClaims>::from_public_der(&pub_bytes)
+            .unwrap()
+            .with_issuer("clrinf-auth"),
+    );
+
+    // Verify-only rejects token issuance
+    let now_claims = JwtCustomClaims {
+        sub: "u-9".into(),
+        tenant_id: "t-ed".into(),
+        jti: "jti-ok".into(),
+        exp: 4_102_444_800,
+        iat: 1_700_000_000,
+    };
+    assert!(verifier.issue_claims(&now_claims).is_err());
+
+    let token = issuer.issue_claims(&now_claims).unwrap();
+    let decoded = verifier.verify_claims_sync(&token).unwrap();
+    assert_eq!(decoded.sub, "u-9");
+
+    // Expired token -> AuthError::TokenExpired
+    let expired_token = issuer
+        .issue_claims(&JwtCustomClaims {
+            jti: "jti-exp".into(),
+            exp: 100,
+            ..now_claims.clone()
+        })
+        .unwrap();
+    assert!(matches!(
+        verifier.verify_claims_sync(&expired_token),
+        Err(AuthError::TokenExpired)
+    ));
+
+    // Wrong key -> AuthError::InvalidToken
+    let other_ephemeral = Ed25519TokenService::<JwtCustomClaims>::generate_ephemeral().unwrap();
+    assert!(matches!(
+        other_ephemeral.verify_claims_sync(&token),
+        Err(AuthError::InvalidToken(_))
+    ));
+
+    struct RevokeOne;
+    impl RevocationChecker for RevokeOne {
+        fn is_revoked(
+            &self,
+            token_id: &str,
+        ) -> Pin<Box<dyn Future<Output = clrinf_core::auth::AuthResult<bool>> + Send + '_>>
+        {
+            let revoked = token_id == "jti-revoked";
+            Box::pin(async move { Ok(revoked) })
+        }
+    }
+
+    let cfg = TypedAuthConfig::new(verifier).with_revocation_checker(Arc::new(RevokeOne));
+    let app = Router::new()
+        .route(
+            "/protected",
+            get(
+                |Authenticated(claims): Authenticated<JwtCustomClaims>,
+                 Extension(ctx): Extension<RequestContext>| async move {
+                    format!("{}:{}", claims.sub, ctx.tenant_id)
+                },
+            ),
+        )
+        .layer(middleware::from_fn_with_state(cfg, typed_auth_middleware));
+
+    let ok_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/protected")
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_resp.status(), StatusCode::OK);
+    assert_eq!(
+        to_bytes(ok_resp.into_body(), 4096).await.unwrap(),
+        &b"u-9:t-ed"[..]
+    );
+
+    let revoked_tok = issuer
+        .issue_claims(&JwtCustomClaims {
+            jti: "jti-revoked".into(),
+            ..now_claims
+        })
+        .unwrap();
+    let rev_resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/protected")
+                .header("authorization", format!("Bearer {revoked_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rev_resp.status(), StatusCode::UNAUTHORIZED);
+    let rev_body: Value =
+        serde_json::from_slice(&to_bytes(rev_resp.into_body(), 4096).await.unwrap()).unwrap();
+    assert_eq!(rev_body["error_code"], "TOKEN_REVOKED");
+}

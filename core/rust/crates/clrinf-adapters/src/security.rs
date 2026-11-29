@@ -1,15 +1,17 @@
 use crate::AppError;
 use axum::{
-    extract::{Request, State},
+    async_trait,
+    extract::{FromRequestParts, Request, State},
     http::{
         header::{COOKIE, ORIGIN},
+        request::Parts,
         HeaderMap,
     },
     middleware::Next,
     response::{IntoResponse, Response},
 };
 use clrinf_core::{
-    auth::{AuthError, Claims, ClaimsContext, RevocationChecker, TokenService, TypedTokenService},
+    auth::{AuthError, Claims, ClaimsContext, RevocationChecker, TypedTokenService},
     RequestContext,
 };
 use std::collections::HashSet;
@@ -81,6 +83,50 @@ impl OriginAllowlist {
         let normalized = normalize_origin(origin);
         !normalized.is_empty() && self.origins.contains(&normalized)
     }
+
+    /// Validates `Origin` (and `Authorization` / `Cookie` under [`MissingOriginPolicy`])
+    /// headers against the configured allowlist, failing closed when multiple `Origin` headers
+    /// are supplied.
+    pub fn validate_headers(&self, headers: &HeaderMap) -> Result<(), AppError> {
+        let mut origins = headers.get_all(ORIGIN).iter();
+        match (origins.next(), origins.next()) {
+            (Some(_), Some(_)) => Err(AppError::forbidden_code(
+                "MULTIPLE_ORIGINS",
+                "Multiple Origin headers are not allowed",
+            )),
+            (Some(value), None) => {
+                let origin = value.to_str().map_err(|_| {
+                    AppError::forbidden_code("INVALID_ORIGIN", "Invalid Origin header")
+                })?;
+                if self.is_allowed(origin) {
+                    Ok(())
+                } else {
+                    Err(AppError::forbidden_code(
+                        "ORIGIN_NOT_ALLOWED",
+                        format!("Origin '{origin}' is not allowed"),
+                    ))
+                }
+            }
+            (None, _) => match self.missing_origin_policy {
+                MissingOriginPolicy::AllowAll => Ok(()),
+                MissingOriginPolicy::AllowOnlyWithBearerAndNoCookie
+                    if extract_bearer_token(headers).is_some() && headers.get(COOKIE).is_none() =>
+                {
+                    Ok(())
+                }
+                MissingOriginPolicy::AllowOnlyWithBearerAndNoCookie => {
+                    Err(AppError::forbidden_code(
+                        "ORIGIN_REQUIRED",
+                        "Origin header is required unless using Bearer auth without cookies",
+                    ))
+                }
+                MissingOriginPolicy::Deny => Err(AppError::forbidden_code(
+                    "ORIGIN_REQUIRED",
+                    "Origin header is required",
+                )),
+            },
+        }
+    }
 }
 
 /// Rejects requests whose `Origin` violates [`OriginAllowlist`] and [`MissingOriginPolicy`].
@@ -89,35 +135,9 @@ pub async fn origin_allowlist_middleware(
     req: Request,
     next: Next,
 ) -> Response {
-    let origin_header = match req.headers().get(ORIGIN) {
-        Some(value) => match value.to_str() {
-            Ok(s) => Some(s),
-            Err(_) => return AppError::Forbidden("Invalid Origin header".into()).into_response(),
-        },
-        None => None,
-    };
-
-    match origin_header {
-        None => match allowlist.missing_origin_policy {
-            MissingOriginPolicy::AllowAll => next.run(req).await,
-            MissingOriginPolicy::AllowOnlyWithBearerAndNoCookie
-                if extract_bearer_token(req.headers()).is_some()
-                    && req.headers().get(COOKIE).is_none() =>
-            {
-                next.run(req).await
-            }
-            MissingOriginPolicy::AllowOnlyWithBearerAndNoCookie => AppError::Forbidden(
-                "Origin header is required unless using Bearer auth without cookies".into(),
-            )
-            .into_response(),
-            MissingOriginPolicy::Deny => {
-                AppError::Forbidden("Origin header is required".into()).into_response()
-            }
-        },
-        Some(origin) if allowlist.is_allowed(origin) => next.run(req).await,
-        Some(origin) => {
-            AppError::Forbidden(format!("Origin '{origin}' is not allowed")).into_response()
-        }
+    match allowlist.validate_headers(req.headers()) {
+        Ok(()) => next.run(req).await,
+        Err(err) => err.into_response(),
     }
 }
 
@@ -308,12 +328,52 @@ where
     run_typed_auth(cfg, req, next).await
 }
 
-/// Verifies Bearer or Cookie tokens with [`TokenService`], attaches [`Claims`]
-/// as a request extension, and optionally enriches [`RequestContext`] with the claim's tenant ID.
-pub async fn auth_middleware<T: TokenService + 'static>(
+/// Verifies Bearer or Cookie tokens with any [`TypedTokenService<Claims>`] (including any
+/// [`clrinf_core::auth::TokenService`]), attaches [`Claims`] as a request extension, and
+/// optionally enriches [`RequestContext`] with the claim's tenant ID.
+pub async fn auth_middleware<T: TypedTokenService<Claims> + 'static>(
     State(cfg): State<AuthConfig<T>>,
     req: Request,
     next: Next,
 ) -> Response {
     run_typed_auth(cfg, req, next).await
+}
+
+/// Axum request-parts extractor yielding verified authentication claims `C` inserted by
+/// [`auth_middleware`] or [`typed_auth_middleware`].
+#[derive(Clone, Debug)]
+pub struct Authenticated<C>(pub C);
+
+impl<C> Authenticated<C> {
+    pub fn into_inner(self) -> C {
+        self.0
+    }
+}
+
+impl<C> std::ops::Deref for Authenticated<C> {
+    type Target = C;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+#[async_trait]
+impl<S, C> FromRequestParts<S> for Authenticated<C>
+where
+    S: Send + Sync,
+    C: Clone + Send + Sync + 'static,
+{
+    type Rejection = AppError;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        parts
+            .extensions
+            .get::<C>()
+            .cloned()
+            .map(Self)
+            .ok_or_else(|| {
+                AppError::unauthorized_code("MISSING_CREDENTIALS", "Missing authenticated claims")
+            })
+    }
 }

@@ -23,6 +23,11 @@ pub enum AppError {
         message: String,
         retry_after_secs: Option<u64>,
     },
+    RateLimited {
+        code: String,
+        message: String,
+        retry_after_secs: Option<u64>,
+    },
     Unavailable(String),
     Internal(String),
     Custom {
@@ -84,6 +89,26 @@ impl AppError {
         Self::custom(StatusCode::SERVICE_UNAVAILABLE, code, message)
     }
 
+    pub fn payload_too_large_code(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self::custom(StatusCode::PAYLOAD_TOO_LARGE, code, message)
+    }
+
+    pub fn too_many_requests_code(
+        code: impl Into<String>,
+        message: impl Into<String>,
+        retry_after_secs: Option<u64>,
+    ) -> Self {
+        Self::RateLimited {
+            code: code.into(),
+            message: message.into(),
+            retry_after_secs,
+        }
+    }
+
+    pub fn internal_code(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self::custom(StatusCode::INTERNAL_SERVER_ERROR, code, message)
+    }
+
     /// Returns the HTTP [`StatusCode`] mapped by this error.
     pub fn status(&self) -> StatusCode {
         match self {
@@ -93,7 +118,9 @@ impl AppError {
             Self::NotFound(_) => StatusCode::NOT_FOUND,
             Self::Conflict(_) => StatusCode::CONFLICT,
             Self::PayloadTooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
-            Self::TooManyRequests { .. } => StatusCode::TOO_MANY_REQUESTS,
+            Self::TooManyRequests { .. } | Self::RateLimited { .. } => {
+                StatusCode::TOO_MANY_REQUESTS
+            }
             Self::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
             Self::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
             Self::Custom { status, .. } => *status,
@@ -150,6 +177,17 @@ impl AppError {
             } => (
                 StatusCode::TOO_MANY_REQUESTS,
                 "TOO_MANY_REQUESTS".into(),
+                message.clone(),
+                true,
+                *retry_after_secs,
+            ),
+            Self::RateLimited {
+                code,
+                message,
+                retry_after_secs,
+            } => (
+                StatusCode::TOO_MANY_REQUESTS,
+                code.clone(),
                 message.clone(),
                 true,
                 *retry_after_secs,

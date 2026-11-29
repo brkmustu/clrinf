@@ -96,6 +96,27 @@ pub struct McpConfig {
     pub profile: Option<String>,
 }
 
+/// Optional `parsql` verification settings under `[parsql]` in `clrinf.rules.toml`.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ParsqlVerifyConfig {
+    /// Run `parsql migrate lint --strict` during full `clrinf verify`.
+    #[serde(default)]
+    pub migrate_lint_strict: bool,
+    /// Optional migrations directory passed via `--dir` to `parsql migrate lint`.
+    pub migrations_dir: Option<String>,
+    /// Schema check mode (`"off"`, `"snapshot"`, or `"live"`).
+    pub schema_check: Option<String>,
+    /// Snapshot files verified when `schema_check = "snapshot"` (defaults to `["parsql-schema.json"]`).
+    #[serde(default)]
+    pub schema_snapshots: Vec<String>,
+    /// Optional Cargo manifest path passed to `cargo check` when `run_cargo_check = true`.
+    pub cargo_manifest: Option<String>,
+    /// Execute `cargo check` with `PARSQL_SCHEMA_CHECK=<schema_check>` during full `clrinf verify`.
+    #[serde(default)]
+    pub run_cargo_check: bool,
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RulesFile {
@@ -111,6 +132,8 @@ pub struct RulesFile {
     pub agents: AgentsConfig,
     #[serde(default)]
     pub mcp: McpConfig,
+    #[serde(default)]
+    pub parsql: Option<ParsqlVerifyConfig>,
 }
 
 #[derive(Debug, Clone)]
@@ -126,11 +149,17 @@ impl Rules {
         if !path.is_file() {
             return Ok(None);
         }
-        let text = std::fs::read_to_string(&path).with_context(|| format!("Reading {}", path.display()))?;
-        let file: RulesFile = toml::from_str(&text).with_context(|| format!("Invalid {}", path.display()))?;
+        let text = std::fs::read_to_string(&path)
+            .with_context(|| format!("Reading {}", path.display()))?;
+        let file: RulesFile =
+            toml::from_str(&text).with_context(|| format!("Invalid {}", path.display()))?;
         for rule in &file.forbid {
             if rule.id.trim().is_empty() || rule.pattern.is_empty() || rule.paths.is_empty() {
-                bail!("{}: forbid rule '{}' needs id, pattern and at least one path", RULES_FILE, rule.id);
+                bail!(
+                    "{}: forbid rule '{}' needs id, pattern and at least one path",
+                    RULES_FILE,
+                    rule.id
+                );
             }
         }
         for rule in &file.boundaries {
@@ -142,11 +171,31 @@ impl Rules {
                 );
             }
         }
-        Ok(Some(Self { root: root.to_path_buf(), file }))
+        if let Some(parsql) = &file.parsql {
+            if let Some(mode) = &parsql.schema_check {
+                if !matches!(mode.as_str(), "off" | "snapshot" | "live") {
+                    bail!(
+                        "{}: [parsql].schema_check '{}' must be one of \"off\", \"snapshot\", or \"live\"",
+                        RULES_FILE,
+                        mode
+                    );
+                }
+            }
+        }
+        Ok(Some(Self {
+            root: root.to_path_buf(),
+            file,
+        }))
     }
 
     pub fn schema_dir(&self) -> PathBuf {
-        self.root.join(self.file.events.schema_dir.as_deref().unwrap_or(DEFAULT_SCHEMA_DIR))
+        self.root.join(
+            self.file
+                .events
+                .schema_dir
+                .as_deref()
+                .unwrap_or(DEFAULT_SCHEMA_DIR),
+        )
     }
 
     pub fn service_dirs(&self) -> Vec<(String, PathBuf)> {
@@ -288,11 +337,8 @@ pub fn check_boundaries(rules: &Rules, only: Option<&[PathBuf]>) -> Result<Vec<R
             .iter()
             .map(|m| (m.as_str(), module_segment_name(m)))
             .collect();
-        let public_lower: Vec<String> = rule
-            .public
-            .iter()
-            .map(|p| p.to_ascii_lowercase())
-            .collect();
+        let public_lower: Vec<String> =
+            rule.public.iter().map(|p| p.to_ascii_lowercase()).collect();
 
         for (mod_dir, self_mod) in &entries {
             let dir = rules.root.join(mod_dir);
@@ -418,7 +464,11 @@ pub fn render_agent_block(rules: Option<&Rules>) -> String {
         out.push_str("\n### Event topology\n");
         out.push_str(&format!(
             "- Schemas: `{}`\n",
-            r.file.events.schema_dir.as_deref().unwrap_or(DEFAULT_SCHEMA_DIR)
+            r.file
+                .events
+                .schema_dir
+                .as_deref()
+                .unwrap_or(DEFAULT_SCHEMA_DIR)
         ));
         for (name, _) in &services {
             let dir = &r.file.events.services[name];
@@ -435,12 +485,18 @@ mod tests {
     use super::*;
 
     fn rules_with(toml_text: &str, root: &Path) -> Rules {
-        Rules { root: root.to_path_buf(), file: toml::from_str(toml_text).unwrap() }
+        Rules {
+            root: root.to_path_buf(),
+            file: toml::from_str(toml_text).unwrap(),
+        }
     }
 
     #[test]
     fn parses_and_rejects_unknown_keys() {
-        assert!(toml::from_str::<RulesFile>("[events]\nschema_dir = \"s\"\n[events.services]\nbilling = \"b\"").is_ok());
+        assert!(toml::from_str::<RulesFile>(
+            "[events]\nschema_dir = \"s\"\n[events.services]\nbilling = \"b\""
+        )
+        .is_ok());
         assert!(toml::from_str::<RulesFile>("bogus = 1").is_err());
     }
 
@@ -449,7 +505,11 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("clrinf-rules-test-{}", std::process::id()));
         let domain = dir.join("src/domain");
         std::fs::create_dir_all(&domain).unwrap();
-        std::fs::write(domain.join("a.ts"), "import x from \"../Infrastructure/db\";\n// Infrastructure note\n").unwrap();
+        std::fs::write(
+            domain.join("a.ts"),
+            "import x from \"../Infrastructure/db\";\n// Infrastructure note\n",
+        )
+        .unwrap();
         std::fs::write(
             domain.join("gen.ts"),
             "// Code generated by clrinf-codegen. DO NOT EDIT.\nimport Infrastructure from \"x\";\n",
@@ -523,7 +583,8 @@ mod tests {
 
     #[test]
     fn boundary_rules_block_internal_cross_module_imports_and_allow_public_contracts() {
-        let dir = std::env::temp_dir().join(format!("clrinf-rules-boundary-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("clrinf-rules-boundary-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("services/orders/src")).unwrap();
         std::fs::create_dir_all(dir.join("services/billing/src")).unwrap();
@@ -546,13 +607,47 @@ mod tests {
         let issues = check_boundaries(&rules, None).unwrap();
         assert_eq!(issues.len(), 2, "{issues:?}");
         assert_eq!(issues[0].code, "RULE_MODULE_BOUNDARY_VIOLATION");
-        assert_eq!(issues[0].file.replace('\\', "/"), "services/billing/src/app.rs");
+        assert_eq!(
+            issues[0].file.replace('\\', "/"),
+            "services/billing/src/app.rs"
+        );
         assert_eq!(issues[0].line, 2);
-        assert_eq!(issues[1].file.replace('\\', "/"), "services/orders/src/handler.ts");
+        assert_eq!(
+            issues[1].file.replace('\\', "/"),
+            "services/orders/src/handler.ts"
+        );
         assert_eq!(issues[1].line, 3);
 
         let lines = constraint_lines(Some(&rules));
-        assert!(lines.iter().any(|l| l.contains("module-isolation") && l.contains("contracts")));
+        assert!(lines
+            .iter()
+            .any(|l| l.contains("module-isolation") && l.contains("contracts")));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn parsql_verify_config_validates_schema_check_mode() {
+        let dir = std::env::temp_dir().join(format!("clrinf-rules-parsql-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        std::fs::write(
+            dir.join(RULES_FILE),
+            "[parsql]\nmigrate_lint_strict = true\nschema_check = \"snapshot\"\nschema_snapshots = [\"crates/db/parsql-schema.json\"]\n",
+        )
+        .unwrap();
+        let loaded = Rules::load(&dir).unwrap().unwrap();
+        let parsql = loaded.file.parsql.unwrap();
+        assert!(parsql.migrate_lint_strict);
+        assert_eq!(parsql.schema_check.as_deref(), Some("snapshot"));
+        assert_eq!(
+            parsql.schema_snapshots,
+            vec!["crates/db/parsql-schema.json"]
+        );
+
+        std::fs::write(dir.join(RULES_FILE), "[parsql]\nschema_check = \"bogus\"\n").unwrap();
+        assert!(Rules::load(&dir).is_err());
+
         let _ = std::fs::remove_dir_all(dir);
     }
 }

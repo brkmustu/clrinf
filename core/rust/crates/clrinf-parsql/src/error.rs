@@ -123,81 +123,157 @@ pub fn parsql_to_crud_error(err: ParsqlError) -> CrudError {
     }
 }
 
+#[derive(Default)]
+struct ErrorOverrides {
+    conflict: Option<(String, String)>,
+    not_found: Option<(String, String)>,
+    validation: Option<(String, String)>,
+    unavailable: Option<(String, String)>,
+}
+
+impl ErrorOverrides {
+    fn apply(self, err: ParsqlError) -> AppError {
+        if matches!(err, ParsqlError::NotFound) {
+            if let Some((code, msg)) = self.not_found {
+                return AppError::not_found_code(code, msg);
+            }
+        }
+        if is_unique_error(&err) {
+            if let Some((code, msg)) = self.conflict {
+                tracing::warn!(error = %err, code = %code, "parsql conflict");
+                return AppError::conflict_code(code, msg);
+            }
+        }
+        if is_validation_error(&err) {
+            if let Some((code, msg)) = self.validation {
+                tracing::debug!(error = %err, code = %code, "parsql validation failure");
+                return AppError::bad_request_code(code, msg);
+            }
+        }
+        if matches!(
+            err,
+            ParsqlError::ConnectionPool(_)
+                | ParsqlError::Transaction(_)
+                | ParsqlError::Database(_)
+                | ParsqlError::Other(_)
+        ) || is_unavailable_error(&err)
+        {
+            if let Some((code, msg)) = self.unavailable {
+                tracing::error!(error = %err, code = %code, "parsql database unavailable");
+                return AppError::unavailable_code(code, msg);
+            }
+        }
+        parsql_to_app_error(err)
+    }
+}
+
+/// Value-based fluent builder for converting a [`ParsqlError`] into a domain-coded [`AppError`].
+pub struct ParsqlErrorBuilder {
+    err: ParsqlError,
+    overrides: ErrorOverrides,
+}
+
+impl ParsqlErrorBuilder {
+    pub fn new(err: ParsqlError) -> Self {
+        Self {
+            err,
+            overrides: ErrorOverrides::default(),
+        }
+    }
+
+    pub fn unique_conflict(mut self, code: impl Into<String>, message: impl Into<String>) -> Self {
+        self.overrides.conflict = Some((code.into(), message.into()));
+        self
+    }
+
+    pub fn not_found(mut self, code: impl Into<String>, message: impl Into<String>) -> Self {
+        self.overrides.not_found = Some((code.into(), message.into()));
+        self
+    }
+
+    pub fn validation(mut self, code: impl Into<String>, message: impl Into<String>) -> Self {
+        self.overrides.validation = Some((code.into(), message.into()));
+        self
+    }
+
+    pub fn unavailable(mut self, code: impl Into<String>, message: impl Into<String>) -> Self {
+        self.overrides.unavailable = Some((code.into(), message.into()));
+        self
+    }
+
+    pub fn build(self) -> AppError {
+        self.overrides.apply(self.err)
+    }
+
+    pub fn into_app_error(self) -> AppError {
+        self.build()
+    }
+}
+
 /// Fluent mapper for turning `Result<T, ParsqlError>` into domain-coded HTTP [`AppError`]
 /// without repeating `map_db_err` helpers in every service.
 pub struct ParsqlErrorMapper<T> {
     result: Result<T, ParsqlError>,
-    conflict_override: Option<(String, String)>,
-    not_found_override: Option<(String, String)>,
-    validation_override: Option<(String, String)>,
-    unavailable_override: Option<(String, String)>,
+    overrides: ErrorOverrides,
 }
 
 impl<T> ParsqlErrorMapper<T> {
     pub fn new(result: Result<T, ParsqlError>) -> Self {
         Self {
             result,
-            conflict_override: None,
-            not_found_override: None,
-            validation_override: None,
-            unavailable_override: None,
+            overrides: ErrorOverrides::default(),
         }
     }
 
     pub fn unique_conflict(mut self, code: impl Into<String>, message: impl Into<String>) -> Self {
-        self.conflict_override = Some((code.into(), message.into()));
+        self.overrides.conflict = Some((code.into(), message.into()));
         self
     }
 
     pub fn not_found(mut self, code: impl Into<String>, message: impl Into<String>) -> Self {
-        self.not_found_override = Some((code.into(), message.into()));
+        self.overrides.not_found = Some((code.into(), message.into()));
         self
     }
 
     pub fn validation(mut self, code: impl Into<String>, message: impl Into<String>) -> Self {
-        self.validation_override = Some((code.into(), message.into()));
+        self.overrides.validation = Some((code.into(), message.into()));
         self
     }
 
     pub fn unavailable(mut self, code: impl Into<String>, message: impl Into<String>) -> Self {
-        self.unavailable_override = Some((code.into(), message.into()));
+        self.overrides.unavailable = Some((code.into(), message.into()));
         self
     }
 
     pub fn into_app_error(self) -> Result<T, AppError> {
-        self.result.map_err(|err| {
-            if matches!(err, ParsqlError::NotFound) {
-                if let Some((code, msg)) = self.not_found_override {
-                    return AppError::not_found_code(code, msg);
-                }
-            }
-            if is_unique_error(&err) {
-                if let Some((code, msg)) = self.conflict_override {
-                    tracing::warn!(error = %err, code = %code, "parsql conflict");
-                    return AppError::conflict_code(code, msg);
-                }
-            }
-            if is_validation_error(&err) {
-                if let Some((code, msg)) = self.validation_override {
-                    tracing::debug!(error = %err, code = %code, "parsql validation failure");
-                    return AppError::bad_request_code(code, msg);
-                }
-            }
-            if matches!(
-                err,
-                ParsqlError::ConnectionPool(_)
-                    | ParsqlError::Transaction(_)
-                    | ParsqlError::Database(_)
-                    | ParsqlError::Other(_)
-            ) || is_unavailable_error(&err)
-            {
-                if let Some((code, msg)) = self.unavailable_override {
-                    tracing::error!(error = %err, code = %code, "parsql database unavailable");
-                    return AppError::unavailable_code(code, msg);
-                }
-            }
-            parsql_to_app_error(err)
-        })
+        let overrides = self.overrides;
+        self.result.map_err(|err| overrides.apply(err))
+    }
+}
+
+/// Value-level extension trait for mapping [`ParsqlError`] directly into `clrinf` errors.
+pub trait ParsqlErrorExt {
+    fn into_app_error(self) -> AppError;
+    fn into_app_error_detailed(self) -> AppError;
+    fn into_crud_error(self) -> CrudError;
+    fn into_app_error_builder(self) -> ParsqlErrorBuilder;
+}
+
+impl ParsqlErrorExt for ParsqlError {
+    fn into_app_error(self) -> AppError {
+        parsql_to_app_error(self)
+    }
+
+    fn into_app_error_detailed(self) -> AppError {
+        parsql_to_app_error_detailed(self)
+    }
+
+    fn into_crud_error(self) -> CrudError {
+        parsql_to_crud_error(self)
+    }
+
+    fn into_app_error_builder(self) -> ParsqlErrorBuilder {
+        ParsqlErrorBuilder::new(self)
     }
 }
 
@@ -283,5 +359,17 @@ mod tests {
             serde_json::from_slice(&to_bytes(p_resp.into_body(), 4096).await.unwrap()).unwrap();
         assert_eq!(p_body["error_code"], "DB_DOWN");
         assert_eq!(p_body["retryable"], true);
+
+        // Value-based ParsqlErrorExt::into_app_error_builder
+        let direct_err = ParsqlError::NotFound
+            .into_app_error_builder()
+            .not_found("VAULT_MISSING", "Vault was not found")
+            .build();
+        assert_eq!(direct_err.status(), StatusCode::NOT_FOUND);
+        let d_resp = direct_err.into_response();
+        let dir_body: Value =
+            serde_json::from_slice(&to_bytes(d_resp.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(dir_body["error_code"], "VAULT_MISSING");
+        assert_eq!(dir_body["message"], "Vault was not found");
     }
 }

@@ -76,6 +76,9 @@ fn app_error_response(e: AppError) -> (StatusCode, Json<Value>) {
             "TOO_MANY_REQUESTS".into(),
             message,
         ),
+        AppError::RateLimited { code, message, .. } => {
+            (StatusCode::TOO_MANY_REQUESTS, code, message)
+        }
         AppError::Unavailable(m) => (StatusCode::SERVICE_UNAVAILABLE, "UNAVAILABLE".into(), m),
         AppError::Internal(_) => (
             StatusCode::INTERNAL_SERVER_ERROR,

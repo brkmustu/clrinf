@@ -1,6 +1,8 @@
 pub mod crud;
 pub mod health;
 pub mod http;
+#[cfg(feature = "jwt-ed25519")]
+pub mod jwt_ed25519;
 pub mod memory;
 #[cfg(feature = "postgres")]
 pub mod postgres_crud;
@@ -22,6 +24,8 @@ pub use http::{
     context_middleware, context_middleware_with, preserve_error_body, propagate_context, AppError,
     ContextConfig, ContextMode, CustomErrorFormatter, ErrorWireFormat, PreserveErrorBody,
 };
+#[cfg(feature = "jwt-ed25519")]
+pub use jwt_ed25519::Ed25519TokenService;
 pub use memory::MemoryWorkflowStore;
 #[cfg(feature = "postgres")]
 pub use postgres_crud::PostgresCrudStore;
@@ -31,8 +35,8 @@ pub use postgres_idempotency::PostgresIdempotencyStore;
 pub use postgres_outbox::PostgresOutboxStore;
 pub use security::{
     auth_middleware, extract_bearer_or_cookie, extract_bearer_token, extract_cookie_token,
-    origin_allowlist_middleware, typed_auth_middleware, AuthConfig, MissingOriginPolicy,
-    OriginAllowlist, TypedAuthConfig,
+    origin_allowlist_middleware, typed_auth_middleware, AuthConfig, Authenticated,
+    MissingOriginPolicy, OriginAllowlist, TypedAuthConfig,
 };
 #[cfg(feature = "sqlite")]
 pub use sqlite_crud::SqliteCrudStore;

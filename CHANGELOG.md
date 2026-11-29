@@ -5,7 +5,22 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
-## [Unreleased]
+## [0.1.4] - 2026-11-29
+
+### Added
+- **Release & SemVer Tooling:**
+  - Added [scripts/publish-local-registry.py](file:///c:/Users/dsi/source/repos/clrinf/scripts/publish-local-registry.py) enforcing strict no-overwrite SemVer patch checks before publishing to the local Cargo registry (pass `--allow-overwrite` only for deliberate local overrides).
+- **HTTP, Origin Security & Ed25519 JWT Ergonomics (`clrinf-adapters` `0.1.4`):**
+  - Added `AppError::RateLimited`, `AppError::payload_too_large_code`, `AppError::too_many_requests_code` (`429` with `Retry-After` and `retryable: true`), and `AppError::internal_code`.
+  - Added `OriginAllowlist::validate_headers(&HeaderMap)` for pure unit testing and fail-closed `403 MULTIPLE_ORIGINS` rejection when multiple `Origin` headers are sent; added Axum extractor `Authenticated<C>`.
+  - Added opt-in `jwt-ed25519` feature exporting `Ed25519TokenService<C>` (`from_pem`, `from_public_pem`, `from_pkcs8_der`, `from_public_der`, `from_seed`, `generate_ephemeral`) implementing `TypedTokenService<C>` (compatible with both `auth_middleware` and `typed_auth_middleware`).
+- **Value-Based Error Builder & Configurable Replay Schema (`clrinf-parsql` `0.1.4`):**
+  - Added `ParsqlErrorExt::into_app_error_builder` and `ParsqlErrorBuilder` for direct value-level error mapping (`parsql_err.into_app_error_builder()...build()`).
+  - Added `ReplaySchema` and `ReplayTimeUnit::{Milliseconds, Seconds}` (`ReplaySchema::unscoped("jwt_revocations", "jti", "expires_at")`, `with_schema` / `from_*_with_schema` constructors on SQLite, PostgreSQL, and ScramDB `ReplayGuard`s).
+- **Unified `parsql` CI Gate (`clrinf-codegen` / `clrinf verify` `0.1.4`):**
+  - Added optional `[parsql]` section in `clrinf.rules.toml` (`migrate_lint_strict`, `migrations_dir`, `schema_check`, `schema_snapshots`, `cargo_manifest`, `run_cargo_check`) run automatically on full `clrinf verify`.
+
+## [0.1.3] - 2026-11-28
 
 ### Added
 - **Rust HTTP, Security, Health & Error Ergonomics (`clrinf-adapters` / `clrinf-core` `0.1.3`):**

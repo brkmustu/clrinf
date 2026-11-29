@@ -2,6 +2,7 @@ use axum::{
     body::{to_bytes, Body},
     http::{Request, StatusCode},
     middleware,
+    response::IntoResponse,
     routing::{get, post},
     Json, Router,
 };
@@ -267,4 +268,29 @@ async fn error_field_with_context_rule_status_override_and_health_passthrough_wo
         serde_json::from_slice(&to_bytes(health.into_body(), 4096).await.unwrap()).unwrap();
     assert_eq!(h_body["status"], "unhealthy");
     assert_eq!(h_body["checks"][0]["name"], "db");
+
+    // Remaining coded constructors: payload_too_large_code, too_many_requests_code, internal_code
+    let coded_413 = AppError::payload_too_large_code("BLOB_TOO_LARGE", "Blob limit exceeded");
+    assert_eq!(coded_413.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    let r_413 = coded_413.into_response();
+    let b_413: Value =
+        serde_json::from_slice(&to_bytes(r_413.into_body(), 4096).await.unwrap()).unwrap();
+    assert_eq!(b_413["error_code"], "BLOB_TOO_LARGE");
+
+    let coded_429 = AppError::too_many_requests_code("LOGIN_RATE_LIMIT", "Slow down", Some(17));
+    assert_eq!(coded_429.status(), StatusCode::TOO_MANY_REQUESTS);
+    let r_429 = coded_429.into_response();
+    assert_eq!(r_429.headers()["retry-after"], "17");
+    let b_429: Value =
+        serde_json::from_slice(&to_bytes(r_429.into_body(), 4096).await.unwrap()).unwrap();
+    assert_eq!(b_429["error_code"], "LOGIN_RATE_LIMIT");
+    assert_eq!(b_429["retryable"], true);
+
+    let coded_500 = AppError::internal_code("CRYPTO_FAILURE", "Unexpected sealing error");
+    assert_eq!(coded_500.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let r_500 = coded_500.into_response();
+    let b_500: Value =
+        serde_json::from_slice(&to_bytes(r_500.into_body(), 4096).await.unwrap()).unwrap();
+    assert_eq!(b_500["error_code"], "CRYPTO_FAILURE");
+    assert_eq!(b_500["message"], "Unexpected sealing error");
 }
