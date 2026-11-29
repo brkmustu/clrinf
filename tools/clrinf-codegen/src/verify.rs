@@ -356,41 +356,53 @@ fn check_parsql(
         if let Some(config) = &cfg.config {
             cmd.arg("--config").arg(config);
         }
+        if let Some(dir) = &cfg.migrations_dir {
+            cmd.arg("--dir").arg(dir);
+        }
         if let Some(dialect) = &cfg.dialect {
             cmd.arg("--dialect").arg(dialect);
         }
         if let Some(profile) = &cfg.profile {
             cmd.arg("--profile").arg(profile);
         }
-        cmd.current_dir(root);
-        match cmd.output() {
-            Ok(out) if out.status.success() => {}
-            Ok(out) => {
-                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-                let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                let detail = if !stderr.is_empty() { stderr } else { stdout };
-                issues.push(VerifyIssue {
-                    source: "parsql:migrate-lint".into(),
-                    severity: IssueSeverity::Error,
-                    code: "PARSQL_MIGRATE_LINT_FAILED".into(),
-                    message: if detail.is_empty() {
-                        "`parsql migrate lint --strict` failed".into()
-                    } else {
-                        format!("`parsql migrate lint --strict` failed: {detail}")
-                    },
-                    file: cfg.config.clone().or_else(|| cfg.migrations_dir.clone()),
-                    line: None,
-                });
-            }
-            Err(err) => issues.push(VerifyIssue {
-                source: "parsql:migrate-lint".into(),
-                severity: IssueSeverity::Error,
-                code: "PARSQL_CLI_NOT_FOUND".into(),
-                message: format!("Failed to invoke `parsql migrate lint --strict`: {err}"),
-                file: cfg.config.clone().or_else(|| cfg.migrations_dir.clone()),
-                line: None,
-            }),
+        if let Some(since) = &cfg.since {
+            cmd.arg("--since").arg(since);
         }
+        cmd.current_dir(root);
+        run_parsql_step(
+            &mut cmd,
+            "parsql:migrate-lint",
+            "PARSQL_MIGRATE_LINT_FAILED",
+            "`parsql migrate lint --strict`",
+            cfg.config.clone().or_else(|| cfg.migrations_dir.clone()),
+            None,
+            issues,
+        );
+    }
+
+    if cfg.migrate_validate {
+        checks.push("parsql:migrate-validate".to_string());
+        let mut cmd = std::process::Command::new("parsql");
+        cmd.arg("migrate").arg("validate");
+        if let Some(config) = &cfg.config {
+            cmd.arg("--config").arg(config);
+        }
+        if let Some(dir) = &cfg.migrations_dir {
+            cmd.arg("--dir").arg(dir);
+        }
+        if let Some(profile) = &cfg.profile {
+            cmd.arg("--profile").arg(profile);
+        }
+        cmd.current_dir(root);
+        run_parsql_step(
+            &mut cmd,
+            "parsql:migrate-validate",
+            "PARSQL_MIGRATE_VALIDATE_FAILED",
+            "`parsql migrate validate`",
+            cfg.config.clone().or_else(|| cfg.migrations_dir.clone()),
+            None,
+            issues,
+        );
     }
 
     if cfg.schema_drift_check {
@@ -416,34 +428,15 @@ fn check_parsql(
                 cmd.arg("--profile").arg(profile);
             }
             cmd.current_dir(root);
-            match cmd.output() {
-                Ok(out) if out.status.success() => {}
-                Ok(out) => {
-                    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-                    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                    let detail = if !stderr.is_empty() { stderr } else { stdout };
-                    issues.push(VerifyIssue {
-                        source: "parsql:schema-drift".into(),
-                        severity: IssueSeverity::Error,
-                        code: "PARSQL_SCHEMA_DRIFT".into(),
-                        message: if detail.is_empty() {
-                            format!("`parsql schema check` detected drift for '{snap}'")
-                        } else {
-                            format!("`parsql schema check` failed for '{snap}': {detail}")
-                        },
-                        file: Some(snap.to_string()),
-                        line: Some(1),
-                    });
-                }
-                Err(err) => issues.push(VerifyIssue {
-                    source: "parsql:schema-drift".into(),
-                    severity: IssueSeverity::Error,
-                    code: "PARSQL_CLI_NOT_FOUND".into(),
-                    message: format!("Failed to invoke `parsql schema check`: {err}"),
-                    file: Some(snap.to_string()),
-                    line: Some(1),
-                }),
-            }
+            run_parsql_step(
+                &mut cmd,
+                "parsql:schema-drift",
+                "PARSQL_SCHEMA_DRIFT",
+                &format!("`parsql schema check` for '{snap}'"),
+                Some(snap.to_string()),
+                Some(1),
+                issues,
+            );
         }
     }
 
@@ -481,6 +474,45 @@ fn check_parsql(
                 }),
             }
         }
+    }
+}
+
+fn run_parsql_step(
+    cmd: &mut std::process::Command,
+    source: &str,
+    fail_code: &str,
+    label: &str,
+    file: Option<String>,
+    line: Option<usize>,
+    issues: &mut Vec<VerifyIssue>,
+) {
+    match cmd.output() {
+        Ok(out) if out.status.success() => {}
+        Ok(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            let detail = if !stderr.is_empty() { stderr } else { stdout };
+            issues.push(VerifyIssue {
+                source: source.to_string(),
+                severity: IssueSeverity::Error,
+                code: fail_code.to_string(),
+                message: if detail.is_empty() {
+                    format!("{label} failed")
+                } else {
+                    format!("{label} failed: {detail}")
+                },
+                file,
+                line,
+            });
+        }
+        Err(err) => issues.push(VerifyIssue {
+            source: source.to_string(),
+            severity: IssueSeverity::Error,
+            code: "PARSQL_CLI_NOT_FOUND".into(),
+            message: format!("Failed to invoke {label}: {err}"),
+            file,
+            line,
+        }),
     }
 }
 
@@ -631,6 +663,64 @@ mod tests {
         let valid = run(&dir, None).unwrap();
         assert!(valid.is_valid, "{:?}", valid.issues);
         assert!(valid.checks.contains(&"parsql:snapshots".to_string()));
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn parsql_cli_lint_validate_and_drift_pass_with_parsql_063() {
+        let Ok(ver) = std::process::Command::new("parsql")
+            .arg("--version")
+            .output()
+        else {
+            return;
+        };
+        if !ver.status.success() {
+            return;
+        }
+
+        let dir =
+            std::env::temp_dir().join(format!("clrinf-verify-parsql-cli-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("migrations")).unwrap();
+        std::fs::write(
+            dir.join("migrations/001_init.sql"),
+            "CREATE TABLE items (id BIGINT PRIMARY KEY, name TEXT NOT NULL);\n",
+        )
+        .unwrap();
+
+        let dump = std::process::Command::new("parsql")
+            .args([
+                "schema",
+                "dump",
+                "--from-migrations",
+                "migrations",
+                "--dialect",
+                "scramdb",
+                "-o",
+                "parsql-schema.json",
+            ])
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        assert!(
+            dump.status.success(),
+            "parsql schema dump failed: {}",
+            String::from_utf8_lossy(&dump.stderr)
+        );
+
+        std::fs::write(
+            dir.join("clrinf.rules.toml"),
+            "[parsql]\nmigrate_lint_strict = true\nmigrate_validate = true\nmigrations_dir = \"migrations\"\ndialect = \"scramdb\"\nsince = \"001\"\nschema_check = \"snapshot\"\nschema_drift_check = true\n",
+        )
+        .unwrap();
+
+        let rep = run(&dir, None).unwrap();
+        assert!(rep.is_valid, "{:?}", rep.issues);
+        assert!(rep.checks.contains(&"parsql:snapshots".to_string()));
+        assert!(rep.checks.contains(&"parsql:migrate-lint".to_string()));
+        assert!(rep.checks.contains(&"parsql:migrate-validate".to_string()));
+        assert!(rep.checks.contains(&"parsql:schema-drift".to_string()));
 
         let _ = std::fs::remove_dir_all(dir);
     }

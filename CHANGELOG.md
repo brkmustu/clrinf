@@ -5,6 +5,15 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [0.2.1] - 2026-11-29
+
+### Added
+- **Unified `clrinf` CLI Binary (`tools/clrinf-codegen`):**
+  - Added explicit `[[bin]] name = "clrinf"` (`default-run = "clrinf"`) alongside backwards-compatible `clrinf-codegen`, so `cargo install --path tools/clrinf-codegen` installs `clrinf` directly onto `PATH`.
+- **`clrinf verify` `[parsql]` Alignment with `parsql 0.6.3`:**
+  - Passes `--dir <migrations_dir>` and optional `--since <version>` to `parsql migrate lint --strict`.
+  - Added opt-in `migrate_validate = true` under `[parsql]` in `clrinf.rules.toml` to execute `parsql migrate validate` (`--config`, `--dir`, `--profile`) as part of full `clrinf verify`.
+
 ## [0.2.0] - 2026-11-29
 
 ### Changed (Breaking / Ecosystem Alignment)

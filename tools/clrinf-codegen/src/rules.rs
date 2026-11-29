@@ -105,8 +105,14 @@ pub struct ParsqlVerifyConfig {
     pub migrate_lint_strict: bool,
     /// Optional `parsql.toml` configuration path passed via `--config` to `parsql` CLI.
     pub config: Option<String>,
-    /// Optional migrations directory passed via `--from-migrations` to `parsql schema check`.
+    /// Optional migrations directory passed via `--dir` to `parsql migrate lint` /
+    /// `parsql migrate validate` and `--from-migrations` to `parsql schema check`.
     pub migrations_dir: Option<String>,
+    /// Optional minimum migration version passed via `--since` to `parsql migrate lint`.
+    pub since: Option<String>,
+    /// Run `parsql migrate validate` during full `clrinf verify`.
+    #[serde(default)]
+    pub migrate_validate: bool,
     /// Optional SQL dialect passed via `--dialect` to `parsql migrate lint` / `parsql schema check`.
     pub dialect: Option<String>,
     /// Optional named profile from `parsql.toml` passed via `--profile` to `parsql` CLI.
@@ -642,17 +648,19 @@ mod tests {
 
         std::fs::write(
             dir.join(RULES_FILE),
-            "[parsql]\nmigrate_lint_strict = true\nconfig = \"parsql.toml\"\ndialect = \"scramdb\"\nprofile = \"ci\"\nmigrations_dir = \"migrations\"\nschema_drift_check = true\nschema_check = \"snapshot\"\nschema_snapshots = [\"crates/db/parsql-schema.json\"]\n",
+            "[parsql]\nmigrate_lint_strict = true\nmigrate_validate = true\nconfig = \"parsql.toml\"\ndialect = \"scramdb\"\nprofile = \"ci\"\nmigrations_dir = \"migrations\"\nsince = \"20260101\"\nschema_drift_check = true\nschema_check = \"snapshot\"\nschema_snapshots = [\"crates/db/parsql-schema.json\"]\n",
         )
         .unwrap();
         let loaded = Rules::load(&dir).unwrap().unwrap();
         let parsql = loaded.file.parsql.unwrap();
         assert!(parsql.migrate_lint_strict);
+        assert!(parsql.migrate_validate);
         assert!(parsql.schema_drift_check);
         assert_eq!(parsql.config.as_deref(), Some("parsql.toml"));
         assert_eq!(parsql.dialect.as_deref(), Some("scramdb"));
         assert_eq!(parsql.profile.as_deref(), Some("ci"));
         assert_eq!(parsql.migrations_dir.as_deref(), Some("migrations"));
+        assert_eq!(parsql.since.as_deref(), Some("20260101"));
         assert_eq!(parsql.schema_check.as_deref(), Some("snapshot"));
         assert_eq!(
             parsql.schema_snapshots,

@@ -186,7 +186,7 @@ pipeline.evaluate(&order, &req_ctx).await?;
   - `feature = "sqlite"`: sync `Connection` & non-blocking `AsyncSqlitePool` (`from_async_pool`) for `ParsqlSqlite{Outbox,Idempotency,Crud}Store`, `ParsqlSqliteReplayGuard` (`ReplaySchema` / `ReplayTimeUnit` / `Clock`), `SqliteUnitOfWork`/`run_sqlite_uow`, `AsyncSqliteProbe`.
   - `feature = "postgres"`: `ParsqlPostgres{Outbox,Idempotency,Crud}Store`, `ParsqlPostgresReplayGuard` (`with_schema` / `with_time_unit` / `with_clock`), `PgUnitOfWork`, `PgPoolProbe`.
   - `feature = "scramdb"` / `"scramdb-tls"`: lock-free CAS `ParsqlScramDb{Outbox,Idempotency,Crud}Store`, `ParsqlScramDbReplayGuard`, `PgUnitOfWork`, `ScramDbProbe`, plus `ScopedRevocationChecker`.
-- **Unified CI Gate (`clrinf.rules.toml` `[parsql]`):** Configure `migrate_lint_strict`, `config`, `dialect`, `migrations_dir`, `schema_check = "snapshot"`, `schema_drift_check = true`, and `schema_snapshots` to validate `parsql` schemas alongside `clrinf verify`.
+- **Unified CI Gate (`clrinf.rules.toml` `[parsql]`):** Configure `migrate_lint_strict`, `migrate_validate`, `since`, `config`, `dialect`, `profile`, `migrations_dir` (`--dir` + `--from-migrations`), `schema_check = "snapshot"`, `schema_drift_check = true`, and `schema_snapshots` to validate `parsql` schemas alongside `clrinf verify`.
 
 ## 4. Module Tree & Wiring
 - Raw mode (`--mode raw`): Generates standalone rules and structs with zero external crate dependencies.

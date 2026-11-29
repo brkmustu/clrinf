@@ -1,9 +1,18 @@
 [package]
 name = "clrinf-codegen"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 license = "Apache-2.0"
 description = "Polyglot code generation CLI tool for the clrinf ecosystem"
+default-run = "clrinf"
+
+[[bin]]
+name = "clrinf"
+path = "src/clrinf_main.rs"
+
+[[bin]]
+name = "clrinf-codegen"
+path = "src/main.rs"
 
 [dependencies]
 clap = { version = "4.5", features = ["derive"] }

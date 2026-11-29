@@ -585,3 +585,20 @@ reason = "Domain must stay clean"
         "expected diagnostic in LSP stdout, got:\n{stdout}"
     );
 }
+
+#[test]
+fn clrinf_binary_exposes_version_and_verify_help() {
+    let ver = std::process::Command::new(env!("CARGO_BIN_EXE_clrinf"))
+        .arg("--version")
+        .output()
+        .unwrap();
+    assert!(ver.status.success(), "stderr: {}", String::from_utf8_lossy(&ver.stderr));
+    let ver_out = String::from_utf8_lossy(&ver.stdout);
+    assert!(ver_out.contains("clrinf"), "unexpected --version output: {ver_out}");
+
+    let help = std::process::Command::new(env!("CARGO_BIN_EXE_clrinf"))
+        .args(["verify", "--help"])
+        .output()
+        .unwrap();
+    assert!(help.status.success(), "stderr: {}", String::from_utf8_lossy(&help.stderr));
+}
