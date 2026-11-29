@@ -103,13 +103,22 @@ pub struct ParsqlVerifyConfig {
     /// Run `parsql migrate lint --strict` during full `clrinf verify`.
     #[serde(default)]
     pub migrate_lint_strict: bool,
-    /// Optional migrations directory passed via `--dir` to `parsql migrate lint`.
+    /// Optional `parsql.toml` configuration path passed via `--config` to `parsql` CLI.
+    pub config: Option<String>,
+    /// Optional migrations directory passed via `--from-migrations` to `parsql schema check`.
     pub migrations_dir: Option<String>,
+    /// Optional SQL dialect passed via `--dialect` to `parsql migrate lint` / `parsql schema check`.
+    pub dialect: Option<String>,
+    /// Optional named profile from `parsql.toml` passed via `--profile` to `parsql` CLI.
+    pub profile: Option<String>,
     /// Schema check mode (`"off"`, `"snapshot"`, or `"live"`).
     pub schema_check: Option<String>,
     /// Snapshot files verified when `schema_check = "snapshot"` (defaults to `["parsql-schema.json"]`).
     #[serde(default)]
     pub schema_snapshots: Vec<String>,
+    /// Run `parsql schema check --from-migrations <migrations_dir> -f <snapshot>` to verify snapshot drift.
+    #[serde(default)]
+    pub schema_drift_check: bool,
     /// Optional Cargo manifest path passed to `cargo check` when `run_cargo_check = true`.
     pub cargo_manifest: Option<String>,
     /// Execute `cargo check` with `PARSQL_SCHEMA_CHECK=<schema_check>` during full `clrinf verify`.
@@ -633,12 +642,17 @@ mod tests {
 
         std::fs::write(
             dir.join(RULES_FILE),
-            "[parsql]\nmigrate_lint_strict = true\nschema_check = \"snapshot\"\nschema_snapshots = [\"crates/db/parsql-schema.json\"]\n",
+            "[parsql]\nmigrate_lint_strict = true\nconfig = \"parsql.toml\"\ndialect = \"scramdb\"\nprofile = \"ci\"\nmigrations_dir = \"migrations\"\nschema_drift_check = true\nschema_check = \"snapshot\"\nschema_snapshots = [\"crates/db/parsql-schema.json\"]\n",
         )
         .unwrap();
         let loaded = Rules::load(&dir).unwrap().unwrap();
         let parsql = loaded.file.parsql.unwrap();
         assert!(parsql.migrate_lint_strict);
+        assert!(parsql.schema_drift_check);
+        assert_eq!(parsql.config.as_deref(), Some("parsql.toml"));
+        assert_eq!(parsql.dialect.as_deref(), Some("scramdb"));
+        assert_eq!(parsql.profile.as_deref(), Some("ci"));
+        assert_eq!(parsql.migrations_dir.as_deref(), Some("migrations"));
         assert_eq!(parsql.schema_check.as_deref(), Some("snapshot"));
         assert_eq!(
             parsql.schema_snapshots,

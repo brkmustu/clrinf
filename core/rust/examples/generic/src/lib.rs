@@ -52,7 +52,7 @@ pub mod http {
 
     pub fn router(store: Arc<MemoryWorkflowStore>) -> Router {
         Router::new()
-            .route("/messages/:key", post(record))
+            .route("/messages/{key}", post(record))
             .layer(middleware::from_fn(context_middleware))
             .route(
                 "/health",

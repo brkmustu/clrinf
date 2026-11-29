@@ -442,14 +442,14 @@ impl<T: CrudMetadata, S: CrudStore<T>> CrudRouterBuilder<T, S> {
             router = router.route(T::ROUTE_PREFIX, collection);
         }
         if has_item {
-            let item_path = format!("{}/:id", T::ROUTE_PREFIX.trim_end_matches('/'));
+            let item_path = format!("{}/{{id}}", T::ROUTE_PREFIX.trim_end_matches('/'));
             router = router.route(&item_path, item);
         }
         router.with_state(state)
     }
 }
 
-/// Mounts Axum routes at `T::ROUTE_PREFIX` and `T::ROUTE_PREFIX/:id` for every
+/// Mounts Axum routes at `T::ROUTE_PREFIX` and `T::ROUTE_PREFIX/{id}` for every
 /// operation enabled in `T::OPERATIONS`.
 pub fn crud_router<T: CrudMetadata, S: CrudStore<T>>(
     store: Arc<S>,

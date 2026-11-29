@@ -9,8 +9,39 @@ pub type ReplayResult<T> = Result<T, ReplayError>;
 pub enum ReplayError {
     #[error("replay store unavailable: {0}")]
     Unavailable(String),
+    #[error("replay store database error: {message}")]
+    Database {
+        message: String,
+        sqlstate: Option<String>,
+        retryable: bool,
+    },
     #[error("replay store error: {0}")]
     Other(String),
+}
+
+impl ReplayError {
+    pub fn database(message: impl Into<String>, sqlstate: Option<String>, retryable: bool) -> Self {
+        Self::Database {
+            message: message.into(),
+            sqlstate,
+            retryable,
+        }
+    }
+
+    pub fn sqlstate(&self) -> Option<&str> {
+        match self {
+            Self::Database { sqlstate, .. } => sqlstate.as_deref(),
+            Self::Unavailable(_) | Self::Other(_) => None,
+        }
+    }
+
+    pub fn is_retryable(&self) -> bool {
+        match self {
+            Self::Unavailable(_) => true,
+            Self::Database { retryable, .. } => *retryable,
+            Self::Other(_) => false,
+        }
+    }
 }
 
 /// Lightweight TTL-based replay guard and revocation list abstraction (suitable for JWT

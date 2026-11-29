@@ -112,7 +112,7 @@ def rewrite_parsql_manifest(staged_cargo: Path, vers: str) -> None:
     )
     new_text, count_adapters = re.subn(
         r"clrinf-adapters\s*=\s*\{[^}]*\}",
-        f'clrinf-adapters = {{ version = "{vers}", registry = "local", default-features = false }}',
+        f'clrinf-adapters = {{ version = "{vers}", registry = "local", default-features = false, optional = true }}',
         new_text,
     )
     if count_core != 1 or count_adapters != 1:

@@ -543,3 +543,234 @@ async fn ed25519_token_service_end_to_end_with_typed_auth_and_revocation() {
         serde_json::from_slice(&to_bytes(rev_resp.into_body(), 4096).await.unwrap()).unwrap();
     assert_eq!(rev_body["error_code"], "TOKEN_REVOKED");
 }
+
+#[tokio::test]
+async fn verified_session_requires_validator_and_cookies_no_store_work() {
+    use clrinf_adapters::{
+        no_store_middleware, typed_auth_middleware, SameSite, SessionCookieBuilder,
+        TypedAuthConfig, VerifiedSession,
+    };
+    use clrinf_core::auth::{
+        AuthError, AuthResult, ClaimsContext, SessionValidator, TypedTokenService,
+    };
+
+    #[derive(Clone)]
+    struct SessClaims {
+        sub: String,
+        trusted: bool,
+    }
+    impl ClaimsContext for SessClaims {}
+
+    struct SessParser;
+    impl TypedTokenService<SessClaims> for SessParser {
+        fn verify_claims(
+            &self,
+            token: &str,
+        ) -> Pin<Box<dyn Future<Output = AuthResult<SessClaims>> + Send + '_>> {
+            let trusted = token == "trusted";
+            let sub = token.to_owned();
+            Box::pin(async move { Ok(SessClaims { sub, trusted }) })
+        }
+    }
+
+    struct TrustValidator;
+    impl SessionValidator<SessClaims> for TrustValidator {
+        fn validate_session(
+            &self,
+            claims: &SessClaims,
+        ) -> Pin<Box<dyn Future<Output = AuthResult<()>> + Send + '_>> {
+            let trusted = claims.trusted;
+            Box::pin(async move {
+                if trusted {
+                    Ok(())
+                } else {
+                    Err(AuthError::SessionRevoked)
+                }
+            })
+        }
+    }
+
+    // Without any SessionValidator or RevocationChecker -> VerifiedSession fails closed with 500
+    let unguarded = Router::new()
+        .route(
+            "/sess",
+            get(|VerifiedSession(c): VerifiedSession<SessClaims>| async move { c.sub }),
+        )
+        .layer(middleware::from_fn_with_state(
+            TypedAuthConfig::new(Arc::new(SessParser)),
+            typed_auth_middleware,
+        ));
+    let unguarded_resp = unguarded
+        .oneshot(
+            Request::builder()
+                .uri("/sess")
+                .header("authorization", "Bearer trusted")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unguarded_resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+    // With SessionValidator -> trusted passes, untrusted returns 401 TOKEN_REVOKED
+    let guarded = Router::new()
+        .route(
+            "/sess",
+            get(|VerifiedSession(c): VerifiedSession<SessClaims>| async move { c.sub }),
+        )
+        .layer(middleware::from_fn_with_state(
+            TypedAuthConfig::new(Arc::new(SessParser))
+                .with_session_validator(Arc::new(TrustValidator)),
+            typed_auth_middleware,
+        ))
+        .layer(middleware::from_fn(no_store_middleware));
+
+    let ok = guarded
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/sess")
+                .header("authorization", "Bearer trusted")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), StatusCode::OK);
+    assert_eq!(ok.headers()["cache-control"], "no-store");
+    assert_eq!(ok.headers()["pragma"], "no-cache");
+    assert_eq!(ok.headers()["vary"], "Cookie, Authorization");
+
+    let blocked = guarded
+        .oneshot(
+            Request::builder()
+                .uri("/sess")
+                .header("authorization", "Bearer untrusted")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(blocked.status(), StatusCode::UNAUTHORIZED);
+
+    // SessionCookieBuilder defaults to HttpOnly; Secure; SameSite=Strict
+    let hdr = SessionCookieBuilder::new("sid", "tok123")
+        .with_max_age_secs(3600)
+        .build_header_value()
+        .unwrap();
+    let s = hdr.to_str().unwrap();
+    assert!(s.contains("sid=tok123"));
+    assert!(s.contains("HttpOnly"));
+    assert!(s.contains("Secure"));
+    assert!(s.contains("SameSite=Strict"));
+    assert!(s.contains("Max-Age=3600"));
+
+    let clear = SessionCookieBuilder::new("sid", "tok123")
+        .with_same_site(SameSite::Lax)
+        .insecure_for_local_dev()
+        .build_clear_header_value()
+        .unwrap();
+    let cs = clear.to_str().unwrap();
+    assert!(cs.contains("sid=;"));
+    assert!(cs.contains("Max-Age=0"));
+    assert!(!cs.contains("Secure"));
+    assert!(cs.contains("SameSite=Lax"));
+}
+
+#[cfg(feature = "jwt-ed25519-rust-crypto")]
+#[tokio::test]
+async fn pure_ed25519_token_service_works_with_manual_clock_without_ring() {
+    use clrinf_adapters::{
+        typed_auth_middleware, Authenticated, PureEd25519TokenService, TypedAuthConfig,
+    };
+    use clrinf_core::{
+        auth::{AuthError, ClaimsContext},
+        clock::ManualClock,
+    };
+    use serde::{Deserialize, Serialize};
+
+    #[derive(Clone, Debug, Serialize, Deserialize)]
+    struct PureClaims {
+        sub: String,
+        tenant_id: String,
+        jti: String,
+        iss: String,
+        aud: String,
+        exp: i64,
+        iat: i64,
+    }
+    impl ClaimsContext for PureClaims {
+        fn tenant_id(&self) -> Option<&str> {
+            Some(&self.tenant_id)
+        }
+        fn token_id(&self) -> Option<&str> {
+            Some(&self.jti)
+        }
+    }
+
+    let clock = Arc::new(ManualClock::from_secs(1_000));
+    let issuer = PureEd25519TokenService::<PureClaims>::from_seed(&[11u8; 32])
+        .unwrap()
+        .with_kid("pure-k1");
+    let pub_key = *issuer.public_key_der();
+
+    let verifier = Arc::new(
+        PureEd25519TokenService::<PureClaims>::from_public_der(&pub_key)
+            .unwrap()
+            .with_issuer("auth-svc")
+            .with_audience("api")
+            .with_leeway(5)
+            .with_clock(Arc::clone(&clock) as Arc<dyn clrinf_core::Clock>),
+    );
+
+    let token = issuer
+        .issue_claims(&PureClaims {
+            sub: "u-pure".into(),
+            tenant_id: "t-pure".into(),
+            jti: "jti-p1".into(),
+            iss: "auth-svc".into(),
+            aud: "api".into(),
+            exp: 1_060,
+            iat: 1_000,
+        })
+        .unwrap();
+
+    // Valid at t=1000 and within 5s leeway at t=1065
+    assert_eq!(verifier.verify_claims_sync(&token).unwrap().sub, "u-pure");
+    clock.set_secs(1_065);
+    assert_eq!(verifier.verify_claims_sync(&token).unwrap().sub, "u-pure");
+
+    // Expired at t=1066 -> AuthError::TokenExpired
+    clock.set_secs(1_066);
+    assert!(matches!(
+        verifier.verify_claims_sync(&token),
+        Err(AuthError::TokenExpired)
+    ));
+
+    // Reset clock and test with middleware + Authenticated extractor
+    clock.set_secs(1_010);
+    let app = Router::new()
+        .route(
+            "/pure",
+            get(|Authenticated(c): Authenticated<PureClaims>| async move { c.tenant_id }),
+        )
+        .layer(middleware::from_fn_with_state(
+            TypedAuthConfig::new(verifier),
+            typed_auth_middleware,
+        ));
+    let res = app
+        .oneshot(
+            Request::builder()
+                .uri("/pure")
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(
+        to_bytes(res.into_body(), 4096).await.unwrap(),
+        &b"t-pure"[..]
+    );
+}

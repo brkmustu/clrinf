@@ -1,6 +1,7 @@
 pub mod auth;
 pub mod authz;
 pub mod cache;
+pub mod clock;
 pub mod context;
 pub mod crud;
 pub mod dispatcher;
@@ -15,6 +16,7 @@ pub mod replay;
 pub mod rules;
 pub mod transaction;
 
+pub use clock::{Clock, ManualClock, SystemClock};
 pub use context::{RequestContext, ValidationError};
 pub use dispatcher::{DispatchError, PipelinedHandler, Request, RequestHandler};
 pub use envelope::EventEnvelope;

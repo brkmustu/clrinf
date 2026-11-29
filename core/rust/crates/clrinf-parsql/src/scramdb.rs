@@ -1,6 +1,7 @@
 use crate::error::parsql_to_crud_error;
 use crate::postgres::{
-    ParsqlPostgresCrudStore, ParsqlPostgresIdempotencyStore, ParsqlPostgresOutboxStore,
+    is_pg_unique_violation, now_ms, ParsqlPostgresCrudStore, ParsqlPostgresIdempotencyStore,
+    ParsqlPostgresOutboxStore,
 };
 use async_trait::async_trait;
 use clrinf_core::{
@@ -15,10 +16,11 @@ pub use parsql_scramdb::{create_pool, normalize_scramdb_url, ScramDbConfig, Scra
 use serde_json::Value;
 use std::future::Future;
 use std::pin::Pin;
+use uuid::Uuid;
 
 /// ScramDB [`OutboxStore`] built on `parsql-scramdb` pooling (supporting `scramdb://` URIs,
 /// `rustls` TLS via `scramdb-tls`, database branching via `ScramDbConfig::branch`, and
-/// `FOR UPDATE SKIP LOCKED` multi-worker claims).
+/// ScramDB-native atomic CAS `UPDATE ... RETURNING` claiming without `FOR UPDATE SKIP LOCKED`).
 #[derive(Clone)]
 pub struct ParsqlScramDbOutboxStore {
     inner: ParsqlPostgresOutboxStore,
@@ -72,7 +74,73 @@ impl OutboxStore for ParsqlScramDbOutboxStore {
         limit: usize,
         lease_ms: u64,
     ) -> Pin<Box<dyn Future<Output = OutboxResult<Vec<OutboxDelivery>>> + Send + '_>> {
-        self.inner.claim(limit, lease_ms)
+        Box::pin(async move {
+            if limit == 0 {
+                return Ok(Vec::new());
+            }
+            let now = now_ms();
+            let lease_until = now.saturating_add(i64::try_from(lease_ms).unwrap_or(i64::MAX));
+            let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+            let table = self.inner.table();
+
+            let client = self
+                .pool()
+                .get()
+                .await
+                .map_err(|e| OutboxError::Other(format!("ScramDB pool error: {e}")))?;
+
+            let select_sql = format!(
+                "SELECT tenant_id, event_id
+                 FROM {table}
+                 WHERE (status = 'pending' AND available_at_ms <= $1)
+                    OR (status = 'claimed' AND lease_until_ms IS NOT NULL AND lease_until_ms <= $1)
+                 ORDER BY available_at_ms ASC, created_at_ms ASC
+                 LIMIT $2"
+            );
+            let candidates = client
+                .query(&select_sql, &[&now, &limit_i64])
+                .await
+                .map_err(|e| OutboxError::Other(format!("ScramDB outbox scan failed: {e}")))?;
+
+            let claim_sql = format!(
+                "UPDATE {table}
+                 SET status = 'claimed', lease_token = $1, lease_until_ms = $2
+                 WHERE tenant_id = $3 AND event_id = $4
+                   AND ((status = 'pending' AND available_at_ms <= $5)
+                        OR (status = 'claimed' AND lease_until_ms IS NOT NULL AND lease_until_ms <= $5))
+                 RETURNING payload"
+            );
+
+            let mut out = Vec::with_capacity(candidates.len());
+            for row in candidates {
+                let tenant_id: String = row.try_get(0).map_err(|e| {
+                    OutboxError::Other(format!("Failed to read outbox tenant_id: {e}"))
+                })?;
+                let event_id: String = row.try_get(1).map_err(|e| {
+                    OutboxError::Other(format!("Failed to read outbox event_id: {e}"))
+                })?;
+                let token = Uuid::new_v4().to_string();
+                let claimed = client
+                    .query_opt(
+                        &claim_sql,
+                        &[&token, &lease_until, &tenant_id, &event_id, &now],
+                    )
+                    .await
+                    .map_err(|e| {
+                        OutboxError::Other(format!("ScramDB outbox CAS claim failed: {e}"))
+                    })?;
+                if let Some(claimed_row) = claimed {
+                    let payload_json: String = claimed_row.try_get(0).map_err(|e| {
+                        OutboxError::Other(format!("Failed to read outbox payload: {e}"))
+                    })?;
+                    let event: Value = serde_json::from_str(&payload_json).map_err(|e| {
+                        OutboxError::Other(format!("Failed to decode outbox event JSON: {e}"))
+                    })?;
+                    out.push(OutboxDelivery { event, token });
+                }
+            }
+            Ok(out)
+        })
     }
 
     fn acknowledge(
@@ -95,7 +163,8 @@ impl OutboxStore for ParsqlScramDbOutboxStore {
     }
 }
 
-/// ScramDB [`IdempotencyStore`] built on `parsql-scramdb` pooling with optional TTL expiration.
+/// ScramDB [`IdempotencyStore`] built on `parsql-scramdb` pooling with optional TTL expiration
+/// and lock-free `INSERT ... ON CONFLICT DO NOTHING` atomic claim semantics.
 #[derive(Clone)]
 pub struct ParsqlScramDbIdempotencyStore {
     inner: ParsqlPostgresIdempotencyStore,
@@ -144,7 +213,98 @@ impl IdempotencyStore for ParsqlScramDbIdempotencyStore {
         &self,
         key: &IdempotencyKey,
     ) -> Pin<Box<dyn Future<Output = IdempotencyResult<IdempotencyClaim>> + Send + '_>> {
-        self.inner.claim(key)
+        let key = key.clone();
+        Box::pin(async move {
+            let now = now_ms();
+            let expires_at = self
+                .inner
+                .ttl_ms()
+                .map(|ttl| now.saturating_add(i64::try_from(ttl).unwrap_or(i64::MAX)));
+            let table = self.inner.table();
+
+            let mut client = self
+                .pool()
+                .get()
+                .await
+                .map_err(|e| IdempotencyError::Other(format!("ScramDB pool error: {e}")))?;
+            let tx = client
+                .transaction()
+                .await
+                .map_err(|e| IdempotencyError::Other(format!("ScramDB transaction failed: {e}")))?;
+
+            let cleanup_sql = format!(
+                "DELETE FROM {table}
+                 WHERE tenant_id = $1 AND operation = $2 AND idempotency_key = $3
+                   AND expires_at_ms IS NOT NULL AND expires_at_ms <= $4"
+            );
+            tx.execute(
+                &cleanup_sql,
+                &[&key.tenant_id, &key.operation, &key.key, &now],
+            )
+            .await
+            .map_err(|e| IdempotencyError::Other(format!("ScramDB cleanup failed: {e}")))?;
+
+            let token = Uuid::new_v4().to_string();
+            let insert_sql = format!(
+                "INSERT INTO {table} (tenant_id, operation, idempotency_key, status, owner_token, expires_at_ms, updated_at_ms)
+                 VALUES ($1, $2, $3, 'in_flight', $4, $5, $6)
+                 ON CONFLICT (tenant_id, operation, idempotency_key) DO NOTHING"
+            );
+            let inserted = tx
+                .execute(
+                    &insert_sql,
+                    &[
+                        &key.tenant_id,
+                        &key.operation,
+                        &key.key,
+                        &token,
+                        &expires_at,
+                        &now,
+                    ],
+                )
+                .await
+                .map_err(|e| IdempotencyError::Other(format!("ScramDB claim failed: {e}")))?;
+
+            let claim = if inserted == 1 {
+                IdempotencyClaim::Acquired { token }
+            } else {
+                let select_sql = format!(
+                    "SELECT status, result_json FROM {table}
+                     WHERE tenant_id = $1 AND operation = $2 AND idempotency_key = $3"
+                );
+                match tx
+                    .query_opt(&select_sql, &[&key.tenant_id, &key.operation, &key.key])
+                    .await
+                    .map_err(|e| IdempotencyError::Other(format!("ScramDB lookup failed: {e}")))?
+                {
+                    Some(row) => {
+                        let status: String = row.try_get(0).map_err(|e| {
+                            IdempotencyError::Other(format!("ScramDB status decode failed: {e}"))
+                        })?;
+                        let result_json: Option<String> = row.try_get(1).map_err(|e| {
+                            IdempotencyError::Other(format!("ScramDB result decode failed: {e}"))
+                        })?;
+                        match (status.as_str(), result_json) {
+                            ("completed", Some(raw)) => {
+                                let result: Value = serde_json::from_str(&raw).map_err(|e| {
+                                    IdempotencyError::Other(format!(
+                                        "Failed to decode cached result: {e}"
+                                    ))
+                                })?;
+                                IdempotencyClaim::Completed { result }
+                            }
+                            _ => IdempotencyClaim::Busy,
+                        }
+                    }
+                    None => IdempotencyClaim::Busy,
+                }
+            };
+
+            tx.commit()
+                .await
+                .map_err(|e| IdempotencyError::Other(format!("ScramDB commit failed: {e}")))?;
+            Ok(claim)
+        })
     }
 
     fn complete(
@@ -166,7 +326,8 @@ impl IdempotencyStore for ParsqlScramDbIdempotencyStore {
 }
 
 /// ScramDB [`CrudStore`] built on `parsql-scramdb` pooling with strict `tenant_id`
-/// partitioning, ScramDB branch targeting, and `FOR UPDATE` optimistic concurrency control.
+/// partitioning, ScramDB branch targeting, and atomic compare-and-swap optimistic concurrency
+/// (without `FOR UPDATE`).
 pub struct ParsqlScramDbCrudStore<T: CrudEntity> {
     inner: ParsqlPostgresCrudStore<T>,
 }
@@ -222,8 +383,69 @@ impl<T: CrudEntity> CrudStore<T> for ParsqlScramDbCrudStore<T> {
         self.inner.create(tenant_id, entity).await
     }
 
-    async fn update(&self, tenant_id: &str, entity: T) -> Result<T, CrudError> {
-        self.inner.update(tenant_id, entity).await
+    async fn update(&self, tenant_id: &str, mut entity: T) -> Result<T, CrudError> {
+        if entity.version().is_none() {
+            return self.inner.update(tenant_id, entity).await;
+        }
+        entity.set_tenant_id(tenant_id.to_string());
+        let id = entity.id().to_string();
+        let payload = serde_json::to_string(&entity)
+            .map_err(|e| CrudError::Validation(format!("Failed to serialize entity: {e}")))?;
+        let table = self.inner.table();
+        let client = self
+            .pool()
+            .get()
+            .await
+            .map_err(|e| CrudError::Storage(format!("ScramDB pool error: {e}")))?;
+
+        let select_sql = format!("SELECT payload FROM {table} WHERE tenant_id = $1 AND id = $2");
+        let existing_row = client
+            .query_opt(&select_sql, &[&tenant_id, &id])
+            .await
+            .map_err(|e| CrudError::Storage(format!("ScramDB read failed: {e}")))?;
+        let Some(existing_row) = existing_row else {
+            return Err(CrudError::NotFound(format!(
+                "entity '{}' not found",
+                entity.id()
+            )));
+        };
+        let existing_raw: String = existing_row
+            .try_get(0)
+            .map_err(|e| CrudError::Storage(format!("Failed to decode payload: {e}")))?;
+        let existing: T = serde_json::from_str(&existing_raw)
+            .map_err(|e| CrudError::Storage(format!("Failed to decode entity: {e}")))?;
+        if let (Some(next_version), Some(curr_version)) = (entity.version(), existing.version()) {
+            if next_version <= curr_version {
+                return Err(CrudError::Conflict(format!(
+                    "stale version for entity '{}': expected > {curr_version}, got {next_version}",
+                    entity.id()
+                )));
+            }
+        }
+
+        let cas_sql = format!(
+            "UPDATE {table} SET payload = $3 WHERE tenant_id = $1 AND id = $2 AND payload = $4"
+        );
+        let updated_rows = match client
+            .execute(&cas_sql, &[&tenant_id, &id, &payload, &existing_raw])
+            .await
+        {
+            Ok(n) => n,
+            Err(e) if is_pg_unique_violation(&e) => {
+                return Err(CrudError::Conflict(format!(
+                    "entity '{}' conflict",
+                    entity.id()
+                )))
+            }
+            Err(e) => return Err(CrudError::Storage(format!("ScramDB update failed: {e}"))),
+        };
+        if updated_rows == 0 {
+            return Err(CrudError::Conflict(format!(
+                "concurrent update conflict for entity '{}'",
+                entity.id()
+            )));
+        }
+        Ok(entity)
     }
 
     async fn delete(&self, tenant_id: &str, id: &T::Id) -> Result<bool, CrudError> {

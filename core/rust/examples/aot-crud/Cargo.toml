@@ -1,12 +1,12 @@
 [package]
 name = "clrinf-aot-crud"
-version = "0.1.4"
+version = "0.2.0"
 edition = "2021"
 license = "Apache-2.0"
 
 [dependencies]
 async-trait = "0.1"
-axum = "0.7"
+axum = "0.8"
 clrinf-adapters = { path = "../../crates/clrinf-adapters" }
 clrinf-core = { path = "../../crates/clrinf-core" }
 clrinf-macros = { path = "../../crates/clrinf-macros" }

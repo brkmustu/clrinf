@@ -294,3 +294,85 @@ async fn error_field_with_context_rule_status_override_and_health_passthrough_wo
     assert_eq!(b_500["error_code"], "CRYPTO_FAILURE");
     assert_eq!(b_500["message"], "Unexpected sealing error");
 }
+
+#[tokio::test]
+async fn concurrency_guard_keyed_limiter_and_service_builder_work() {
+    use axum::Extension;
+    use clrinf_adapters::{ConcurrencyGuard, KeyedConnectionLimiter, ServiceBuilder};
+    use clrinf_core::{
+        health::{HealthProbe, HealthState, ProbeReport},
+        RequestContext,
+    };
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    let guard = ConcurrencyGuard::new(1)
+        .with_wait_timeout(Duration::from_millis(5))
+        .with_retry_after_secs(3)
+        .with_error_code("ARGON2_BUSY", "Hasher saturated");
+    let permit = guard.try_acquire().unwrap();
+    let busy = guard.acquire().await.unwrap_err();
+    assert_eq!(busy.status(), StatusCode::TOO_MANY_REQUESTS);
+    drop(permit);
+    assert!(guard.try_acquire().is_ok());
+
+    let limiter = KeyedConnectionLimiter::new();
+    let p1 = limiter.try_acquire("user-1", 1).unwrap();
+    assert_eq!(limiter.active_count("user-1"), 1);
+    assert_eq!(
+        limiter.try_acquire("user-1", 1).err().unwrap().status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    drop(p1);
+    assert_eq!(limiter.active_count("user-1"), 0);
+    assert!(limiter.try_acquire("user-1", 1).is_ok());
+
+    struct OkProbe;
+    impl HealthProbe for OkProbe {
+        fn name(&self) -> &str {
+            "ok"
+        }
+        fn check(&self) -> Pin<Box<dyn Future<Output = ProbeReport> + Send + '_>> {
+            Box::pin(async {
+                ProbeReport {
+                    name: "ok".into(),
+                    state: HealthState::Healthy,
+                    detail: None,
+                    latency_ms: 1,
+                }
+            })
+        }
+    }
+
+    let app = ServiceBuilder::new()
+        .with_router(Router::new().route(
+            "/ping",
+            get(|Extension(ctx): Extension<RequestContext>| async move { ctx.tenant_id }),
+        ))
+        .with_health_probes(vec![Arc::new(OkProbe)])
+        .with_context(ContextConfig::permissive("public"))
+        .with_body_limit(1024)
+        .with_no_store(true)
+        .build();
+
+    let ping = app
+        .clone()
+        .oneshot(Request::builder().uri("/ping").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(ping.status(), StatusCode::OK);
+    assert_eq!(ping.headers()["cache-control"], "no-store");
+
+    let health = app
+        .oneshot(
+            Request::builder()
+                .uri("/health")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(health.status(), StatusCode::OK);
+}

@@ -5,6 +5,29 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [0.2.0] - 2026-11-29
+
+### Changed (Breaking / Ecosystem Alignment)
+- **Axum `0.8` & `tower-http 0.6` Upgrade (`clrinf-adapters`, `clrinf-cli`, examples):**
+  - Upgraded `clrinf-adapters` and all workspace examples from `axum 0.7` to `axum 0.8` (`/{id}` route syntax and native `async fn from_request_parts`), eliminating duplicate `axum 0.7` + `axum 0.8` trees in Axum `0.8` services.
+- **Optional `http` Feature on `clrinf-parsql`:**
+  - `clrinf-adapters` is now behind `feature = "http"` (enabled by default); database-only workers/crates can depend on `clrinf-parsql = { version = "0.2.0", default-features = false, features = ["scramdb"] }` with **zero** Axum or HTTP dependencies.
+- **ScramDB Pure-CAS Stores (`clrinf-parsql/src/scramdb.rs`):**
+  - Replaced `FOR UPDATE SKIP LOCKED` and `FOR UPDATE` in `ParsqlScramDbOutboxStore`, `ParsqlScramDbIdempotencyStore`, and `ParsqlScramDbCrudStore` with lock-free compare-and-swap SQL (`UPDATE ... WHERE ... RETURNING`, `INSERT ... ON CONFLICT DO NOTHING`, payload CAS `UPDATE`).
+
+### Added
+- **Deterministic Time & Structured Replay Diagnostics (`clrinf-core` `0.2.0`):**
+  - Added `Clock`, `SystemClock`, and `ManualClock` (`clrinf_core::clock`) for deterministic TTL/JWT expiration testing without sleeping.
+  - Added `SessionValidator<C>`, `AuthError::SessionRevoked`, `AuthError::Forbidden`, and structured `ReplayError::Database { message, sqlstate, retryable }`.
+- **Fail-Closed Session Extraction, Pure-Rust Ed25519 JWT, Limits & Runtime (`clrinf-adapters` `0.2.0`):**
+  - Added `VerifiedSession<C>` extractor + `TypedAuthConfig::with_session_validator` (fails closed unless stateful `SessionValidator<C>` or `RevocationChecker` verified the session).
+  - Added `jwt-ed25519-rust-crypto` feature exporting `PureEd25519TokenService<C>` powered by `ed25519-dalek` (zero `ring`/`jsonwebtoken` dependencies) with `Clock` support.
+  - Added `SessionCookieBuilder` (`HttpOnly`, `Secure`, `SameSite=Strict` by default), `apply_no_store_headers`, `with_no_store`, `no_store_middleware`, `ConcurrencyGuard`, `KeyedConnectionLimiter`, `ServiceBuilder`, and `graceful_shutdown_signal`.
+- **Lossless Replay Error Bridge & Query Observability (`clrinf-parsql` `0.2.0`):**
+  - Added `replay_to_parsql_error`, `replay_to_app_error`, `ReplayResultExt` (preserving SQLSTATE & retryability), `ReplayGuard::with_clock`, and `QueryObserver` / `observe_query` (`db.query` spans + slow-query warnings).
+- **Aligned `parsql` CLI Gate (`clrinf-codegen` / `clrinf verify` `0.2.0`):**
+  - Updated `[parsql]` in `clrinf.rules.toml` (`config`, `dialect`, `profile`, `migrations_dir`, `schema_drift_check`) to pass real `parsql 0.6+` CLI flags (`parsql migrate lint --strict --config ...` and `parsql schema check --from-migrations ...`).
+
 ## [0.1.4] - 2026-11-29
 
 ### Added

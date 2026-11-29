@@ -1,11 +1,11 @@
 use clrinf_core::{
     auth::{AuthError, AuthResult, RevocationChecker},
+    clock::{Clock, SystemClock},
     replay::{ReplayError, ReplayGuard, ReplayResult},
 };
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Timestamp and TTL storage unit used by [`ReplaySchema`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -19,12 +19,13 @@ pub enum ReplayTimeUnit {
 
 impl ReplayTimeUnit {
     pub fn now(&self) -> i64 {
-        let elapsed = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default();
+        self.now_from(&SystemClock)
+    }
+
+    pub fn now_from(&self, clock: &dyn Clock) -> i64 {
         match self {
-            Self::Milliseconds => i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX),
-            Self::Seconds => i64::try_from(elapsed.as_secs()).unwrap_or(i64::MAX),
+            Self::Milliseconds => clock.now_ms(),
+            Self::Seconds => clock.now_secs(),
         }
     }
 
@@ -299,6 +300,7 @@ mod sqlite_impl {
     pub struct ParsqlSqliteReplayGuard {
         backend: SqliteBackend,
         schema: ReplaySchema,
+        clock: Arc<dyn Clock>,
     }
 
     impl ParsqlSqliteReplayGuard {
@@ -319,6 +321,7 @@ mod sqlite_impl {
             Ok(Self {
                 backend: SqliteBackend::Sync(conn),
                 schema,
+                clock: Arc::new(SystemClock),
             })
         }
 
@@ -334,6 +337,7 @@ mod sqlite_impl {
             Ok(Self {
                 backend: SqliteBackend::Async(pool),
                 schema,
+                clock: Arc::new(SystemClock),
             })
         }
 
@@ -342,13 +346,19 @@ mod sqlite_impl {
         }
 
         pub fn in_memory_with_schema(schema: ReplaySchema) -> Result<Self, ReplayError> {
-            let conn = Connection::open_in_memory()
-                .map_err(|e| ReplayError::Other(format!("Failed to open SQLite replay DB: {e}")))?;
+            let conn = Connection::open_in_memory().map_err(|e| {
+                ReplayError::database(format!("Failed to open SQLite replay DB: {e}"), None, false)
+            })?;
             Self::from_conn_with_schema(Arc::new(Mutex::new(conn)), schema)
         }
 
         pub fn with_time_unit(mut self, unit: ReplayTimeUnit) -> Self {
             self.schema.time_unit = unit;
+            self
+        }
+
+        pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+            self.clock = clock;
             self
         }
 
@@ -409,8 +419,9 @@ mod sqlite_impl {
             let scope = scope.to_owned();
             let key = key.to_owned();
             let schema = self.schema.clone();
+            let clock = Arc::clone(&self.clock);
             Box::pin(async move {
-                let now = schema.time_unit.now();
+                let now = schema.time_unit.now_from(&*clock);
                 let ttl = schema.time_unit.ttl_from_ms(ttl_ms);
                 let expires_at = now.saturating_add(ttl);
                 let del = schema.delete_one_expired_sql("?");
@@ -435,7 +446,7 @@ mod sqlite_impl {
                         Ok(rows == 1)
                     })
                     .await
-                    .map_err(ReplayError::Other)
+                    .map_err(|e| ReplayError::database(e, None, false))
             })
         }
 
@@ -448,8 +459,9 @@ mod sqlite_impl {
             let scope = scope.to_owned();
             let key = key.to_owned();
             let schema = self.schema.clone();
+            let clock = Arc::clone(&self.clock);
             Box::pin(async move {
-                let now = schema.time_unit.now();
+                let now = schema.time_unit.now_from(&*clock);
                 let expires_at = schema.time_unit.expires_at_from_ms(expires_at_ms);
                 let sql = schema.write_sql("?", true);
                 self.backend
@@ -460,7 +472,7 @@ mod sqlite_impl {
                         Ok(())
                     })
                     .await
-                    .map_err(ReplayError::Other)
+                    .map_err(|e| ReplayError::database(e, None, false))
             })
         }
 
@@ -472,8 +484,9 @@ mod sqlite_impl {
             let scope = scope.to_owned();
             let key = key.to_owned();
             let schema = self.schema.clone();
+            let clock = Arc::clone(&self.clock);
             Box::pin(async move {
-                let now = schema.time_unit.now();
+                let now = schema.time_unit.now_from(&*clock);
                 let sql = schema.is_revoked_sql("?");
                 let has_scope = schema.scope_column.is_some();
                 self.backend
@@ -486,14 +499,15 @@ mod sqlite_impl {
                         Ok(found.is_some())
                     })
                     .await
-                    .map_err(ReplayError::Other)
+                    .map_err(|e| ReplayError::database(e, None, false))
             })
         }
 
         fn purge_expired(&self) -> Pin<Box<dyn Future<Output = ReplayResult<u64>> + Send + '_>> {
             let schema = self.schema.clone();
+            let clock = Arc::clone(&self.clock);
             Box::pin(async move {
-                let now = schema.time_unit.now();
+                let now = schema.time_unit.now_from(&*clock);
                 let sql = schema.purge_expired_sql("?");
                 self.backend
                     .run_with("replay", move |conn| {
@@ -503,7 +517,7 @@ mod sqlite_impl {
                         Ok(rows as u64)
                     })
                     .await
-                    .map_err(ReplayError::Other)
+                    .map_err(|e| ReplayError::database(e, None, false))
             })
         }
     }
@@ -552,11 +566,22 @@ mod postgres_impl {
         p
     }
 
+    fn pg_replay_err(err: tokio_postgres::Error) -> ReplayError {
+        if let Some(db) = err.as_db_error() {
+            let code = db.code().code().to_string();
+            let retryable = matches!(code.as_str(), "40001" | "40P01" | "55P03");
+            ReplayError::database(err.to_string(), Some(code), retryable)
+        } else {
+            ReplayError::Unavailable(err.to_string())
+        }
+    }
+
     /// PostgreSQL TTL [`ReplayGuard`] backed by `parsql-deadpool-postgres` [`Pool`].
     #[derive(Clone)]
     pub struct ParsqlPostgresReplayGuard {
         pool: Pool,
         schema: ReplaySchema,
+        clock: Arc<dyn Clock>,
     }
 
     impl ParsqlPostgresReplayGuard {
@@ -566,11 +591,20 @@ mod postgres_impl {
 
         pub fn with_schema(pool: Pool, schema: ReplaySchema) -> Result<Self, ReplayError> {
             schema.validate().map_err(ReplayError::Other)?;
-            Ok(Self { pool, schema })
+            Ok(Self {
+                pool,
+                schema,
+                clock: Arc::new(SystemClock),
+            })
         }
 
         pub fn with_time_unit(mut self, unit: ReplayTimeUnit) -> Self {
             self.schema.time_unit = unit;
+            self
+        }
+
+        pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+            self.clock = clock;
             self
         }
 
@@ -589,10 +623,7 @@ mod postgres_impl {
                 .await
                 .map_err(|e| ReplayError::Unavailable(e.to_string()))?;
             let ddl = self.schema.ddl("BIGINT");
-            client
-                .batch_execute(&ddl)
-                .await
-                .map_err(|e| ReplayError::Other(format!("PG replay schema failed: {e}")))
+            client.batch_execute(&ddl).await.map_err(pg_replay_err)
         }
     }
 
@@ -606,7 +637,7 @@ mod postgres_impl {
             let scope = scope.to_owned();
             let key = key.to_owned();
             Box::pin(async move {
-                let now = self.schema.time_unit.now();
+                let now = self.schema.time_unit.now_from(&*self.clock);
                 let ttl = self.schema.time_unit.ttl_from_ms(ttl_ms);
                 let expires_at = now.saturating_add(ttl);
                 let mut client = self
@@ -614,10 +645,7 @@ mod postgres_impl {
                     .get()
                     .await
                     .map_err(|e| ReplayError::Unavailable(e.to_string()))?;
-                let tx = client
-                    .transaction()
-                    .await
-                    .map_err(|e| ReplayError::Other(e.to_string()))?;
+                let tx = client.transaction().await.map_err(pg_replay_err)?;
                 let del = self.schema.delete_one_expired_sql("$");
                 let del_params = pg_scope_key_time_params(
                     self.schema.scope_column.is_some(),
@@ -625,18 +653,11 @@ mod postgres_impl {
                     &key,
                     &now,
                 );
-                tx.execute(&del, &del_params)
-                    .await
-                    .map_err(|e| ReplayError::Other(e.to_string()))?;
+                tx.execute(&del, &del_params).await.map_err(pg_replay_err)?;
                 let ins = self.schema.write_sql("$", false);
                 let ins_params = pg_write_params(&self.schema, &scope, &key, &expires_at, &now);
-                let rows = tx
-                    .execute(&ins, &ins_params)
-                    .await
-                    .map_err(|e| ReplayError::Other(e.to_string()))?;
-                tx.commit()
-                    .await
-                    .map_err(|e| ReplayError::Other(e.to_string()))?;
+                let rows = tx.execute(&ins, &ins_params).await.map_err(pg_replay_err)?;
+                tx.commit().await.map_err(pg_replay_err)?;
                 Ok(rows == 1)
             })
         }
@@ -650,7 +671,7 @@ mod postgres_impl {
             let scope = scope.to_owned();
             let key = key.to_owned();
             Box::pin(async move {
-                let now = self.schema.time_unit.now();
+                let now = self.schema.time_unit.now_from(&*self.clock);
                 let expires_at = self.schema.time_unit.expires_at_from_ms(expires_at_ms);
                 let client = self
                     .pool
@@ -659,10 +680,7 @@ mod postgres_impl {
                     .map_err(|e| ReplayError::Unavailable(e.to_string()))?;
                 let sql = self.schema.write_sql("$", true);
                 let params = pg_write_params(&self.schema, &scope, &key, &expires_at, &now);
-                client
-                    .execute(&sql, &params)
-                    .await
-                    .map_err(|e| ReplayError::Other(e.to_string()))?;
+                client.execute(&sql, &params).await.map_err(pg_replay_err)?;
                 Ok(())
             })
         }
@@ -675,7 +693,7 @@ mod postgres_impl {
             let scope = scope.to_owned();
             let key = key.to_owned();
             Box::pin(async move {
-                let now = self.schema.time_unit.now();
+                let now = self.schema.time_unit.now_from(&*self.clock);
                 let client = self
                     .pool
                     .get()
@@ -691,24 +709,21 @@ mod postgres_impl {
                 let found = client
                     .query_opt(&sql, &params)
                     .await
-                    .map_err(|e| ReplayError::Other(e.to_string()))?;
+                    .map_err(pg_replay_err)?;
                 Ok(found.is_some())
             })
         }
 
         fn purge_expired(&self) -> Pin<Box<dyn Future<Output = ReplayResult<u64>> + Send + '_>> {
             Box::pin(async move {
-                let now = self.schema.time_unit.now();
+                let now = self.schema.time_unit.now_from(&*self.clock);
                 let client = self
                     .pool
                     .get()
                     .await
                     .map_err(|e| ReplayError::Unavailable(e.to_string()))?;
                 let sql = self.schema.purge_expired_sql("$");
-                client
-                    .execute(&sql, &[&now])
-                    .await
-                    .map_err(|e| ReplayError::Other(e.to_string()))
+                client.execute(&sql, &[&now]).await.map_err(pg_replay_err)
             })
         }
     }
@@ -768,6 +783,11 @@ mod scramdb_impl {
 
         pub fn with_time_unit(mut self, unit: ReplayTimeUnit) -> Self {
             self.inner = self.inner.with_time_unit(unit);
+            self
+        }
+
+        pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+            self.inner = self.inner.with_clock(clock);
             self
         }
 
@@ -885,5 +905,32 @@ mod tests {
         guard.revoke("ignored", "jti-expired", 1000).await.unwrap();
         assert!(guard.purge_expired().await.unwrap() >= 1);
         assert!(!guard.is_revoked("ignored", "jti-expired").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn sqlite_replay_guard_uses_injected_manual_clock_deterministically() {
+        use clrinf_core::clock::ManualClock;
+
+        let clock = Arc::new(ManualClock::from_secs(100));
+        let pool = AsyncSqlitePool::open_in_memory().await.unwrap();
+        let guard = ParsqlSqliteReplayGuard::from_async_pool_with_schema(
+            pool,
+            ReplaySchema::unscoped("seen_transfer_ids", "transfer_id", "expires_at"),
+        )
+        .unwrap()
+        .with_clock(Arc::clone(&clock) as Arc<dyn Clock>);
+        guard.ensure_schema().await.unwrap();
+
+        // Expires at 100 + 400s = 500s
+        assert!(guard.claim_once("_", "tx-500", 400_000).await.unwrap());
+        assert!(!guard.claim_once("_", "tx-500", 400_000).await.unwrap());
+
+        clock.set_secs(499);
+        assert!(guard.is_revoked("_", "tx-500").await.unwrap());
+
+        // At t=500s expiry threshold is reached, claim_once re-acquires cleanly without sleeping
+        clock.set_secs(500);
+        assert!(!guard.is_revoked("_", "tx-500").await.unwrap());
+        assert!(guard.claim_once("_", "tx-500", 60_000).await.unwrap());
     }
 }

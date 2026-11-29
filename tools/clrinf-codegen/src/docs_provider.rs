@@ -174,19 +174,19 @@ pipeline.evaluate(&order, &req_ctx).await?;
 ```
 
 ## 3. HTTP, Security, Health & parsql Companion Crates
-- **`clrinf-adapters` (`AppError`, `ContextConfig`, `security`, `jwt_ed25519`, `health`, `crud`):**
+- **`clrinf-adapters` (Axum `0.8` — `AppError`, `ContextConfig`, `security`, `limits`, `runtime`, `health`, `crud`):**
   - `AppError::{PayloadTooLarge, TooManyRequests, RateLimited, Custom}`, full coded constructors (`unauthorized_code`, `conflict_code`, `payload_too_large_code`, `too_many_requests_code`, `internal_code`, ...), `From<BusinessRuleViolation>` honoring `status_hint`.
-  - `context_middleware_with(ContextConfig::permissive("public").with_error_format(ErrorWireFormat::ErrorFieldWithContext).with_passthrough_json_errors(true))` + `PreserveErrorBody` (`preserve_error_body`).
-  - `origin_allowlist_middleware` & `OriginAllowlist::validate_headers` (rejects multiple `Origin` headers with `403`, enforces `MissingOriginPolicy`), `auth_middleware` / `typed_auth_middleware` (`TypedAuthConfig`, `ClaimsContext`, optional `RevocationChecker`), `Authenticated<C>`, and optional `jwt-ed25519` (`Ed25519TokenService<C>`).
+  - `ServiceBuilder` + `graceful_shutdown_signal`, `ConcurrencyGuard` & `KeyedConnectionLimiter`, `context_middleware_with` + `PreserveErrorBody`.
+  - `origin_allowlist_middleware` & `OriginAllowlist::validate_headers` (rejects multiple `Origin` headers with `403`, enforces `MissingOriginPolicy`), `auth_middleware` / `typed_auth_middleware` (`TypedAuthConfig`, `ClaimsContext`, `RevocationChecker`, `SessionValidator`), `Authenticated<C>`, `VerifiedSession<C>`, `SessionCookieBuilder`, `no_store_middleware`, and optional `jwt-ed25519` (`ring`) or pure-Rust `jwt-ed25519-rust-crypto` (`ed25519-dalek`).
   - `health_router` / `health_router_at` aggregating `HealthProbe` checks into `/health` & `/ready`.
   - `#[derive(ClrinfCrud)]` with `#[crud_version]` + `CrudRouterBuilder` (`If-Match`/`ETag` optimistic locking & `AfterCommitHook`).
   - Optional `sqlite` (`rusqlite 0.37`) & `postgres` features: `Sqlite{Crud,Outbox,Idempotency}Store` and `Postgres{Crud,Outbox,Idempotency}Store`.
 - **`clrinf-parsql` (official `parsql` companion):**
-  - Safe `ParsqlResultExt`, value-based `ParsqlErrorExt` / `ParsqlErrorBuilder`, and `ParsqlErrorMapper` (logs raw DB details server-side, returns clean `AppError` with domain overrides).
-  - `feature = "sqlite"`: sync `Connection` & non-blocking `AsyncSqlitePool` (`from_async_pool`) for `ParsqlSqlite{Outbox,Idempotency,Crud}Store`, `ParsqlSqliteReplayGuard` (`ReplaySchema` / `ReplayTimeUnit`), `SqliteUnitOfWork`/`run_sqlite_uow`, `AsyncSqliteProbe`.
-  - `feature = "postgres"`: `ParsqlPostgres{Outbox,Idempotency,Crud}Store`, `ParsqlPostgresReplayGuard` (`with_schema` / `with_time_unit`), `PgUnitOfWork`, `PgPoolProbe`.
-  - `feature = "scramdb"` / `"scramdb-tls"`: `ParsqlScramDb{Outbox,Idempotency,Crud}Store`, `ParsqlScramDbReplayGuard`, `PgUnitOfWork`, `ScramDbProbe`, plus `ScopedRevocationChecker`.
-- **Unified CI Gate (`clrinf.rules.toml` `[parsql]`):** Configure `migrate_lint_strict = true`, `schema_check = "snapshot"`, and `schema_snapshots` to validate `parsql` schemas alongside `clrinf verify`.
+  - Optional `http` feature (default enabled; disable with `default-features = false` for zero-Axum workers). Safe `ParsqlResultExt`, `ParsqlErrorExt` / `ParsqlErrorBuilder`, `ReplayResultExt` (`replay_to_parsql_error` / `replay_to_app_error`), and `QueryObserver` / `observe_query`.
+  - `feature = "sqlite"`: sync `Connection` & non-blocking `AsyncSqlitePool` (`from_async_pool`) for `ParsqlSqlite{Outbox,Idempotency,Crud}Store`, `ParsqlSqliteReplayGuard` (`ReplaySchema` / `ReplayTimeUnit` / `Clock`), `SqliteUnitOfWork`/`run_sqlite_uow`, `AsyncSqliteProbe`.
+  - `feature = "postgres"`: `ParsqlPostgres{Outbox,Idempotency,Crud}Store`, `ParsqlPostgresReplayGuard` (`with_schema` / `with_time_unit` / `with_clock`), `PgUnitOfWork`, `PgPoolProbe`.
+  - `feature = "scramdb"` / `"scramdb-tls"`: lock-free CAS `ParsqlScramDb{Outbox,Idempotency,Crud}Store`, `ParsqlScramDbReplayGuard`, `PgUnitOfWork`, `ScramDbProbe`, plus `ScopedRevocationChecker`.
+- **Unified CI Gate (`clrinf.rules.toml` `[parsql]`):** Configure `migrate_lint_strict`, `config`, `dialect`, `migrations_dir`, `schema_check = "snapshot"`, `schema_drift_check = true`, and `schema_snapshots` to validate `parsql` schemas alongside `clrinf verify`.
 
 ## 4. Module Tree & Wiring
 - Raw mode (`--mode raw`): Generates standalone rules and structs with zero external crate dependencies.

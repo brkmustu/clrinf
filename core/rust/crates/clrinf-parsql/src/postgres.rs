@@ -29,14 +29,14 @@ fn validate_table_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn now_ms() -> i64 {
+pub(crate) fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
         .unwrap_or(0)
 }
 
-fn is_pg_unique_violation(err: &tokio_postgres::Error) -> bool {
+pub(crate) fn is_pg_unique_violation(err: &tokio_postgres::Error) -> bool {
     err.as_db_error()
         .map(|db| db.code().code() == "23505")
         .unwrap_or(false)
@@ -76,6 +76,10 @@ impl ParsqlPostgresOutboxStore {
 
     pub fn pool(&self) -> &Pool {
         &self.pool
+    }
+
+    pub(crate) fn table(&self) -> &str {
+        &self.table
     }
 
     pub async fn ensure_schema(&self) -> Result<(), OutboxError> {
@@ -329,8 +333,16 @@ impl ParsqlPostgresIdempotencyStore {
         self
     }
 
+    pub(crate) fn ttl_ms(&self) -> Option<u64> {
+        self.ttl_ms
+    }
+
     pub fn pool(&self) -> &Pool {
         &self.pool
+    }
+
+    pub(crate) fn table(&self) -> &str {
+        &self.table
     }
 
     pub async fn ensure_schema(&self) -> Result<(), IdempotencyError> {
@@ -586,6 +598,10 @@ impl<T: CrudEntity> ParsqlPostgresCrudStore<T> {
 
     pub fn pool(&self) -> &Pool {
         &self.pool
+    }
+
+    pub(crate) fn table(&self) -> &str {
+        &self.table
     }
 
     pub async fn ensure_schema(&self) -> Result<(), CrudError> {

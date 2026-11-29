@@ -1,5 +1,6 @@
 pub mod error;
 pub mod health;
+pub mod observability;
 #[cfg(feature = "postgres")]
 pub mod postgres;
 pub mod replay;
@@ -9,9 +10,13 @@ pub mod scramdb;
 pub mod sqlite;
 pub mod uow;
 
+#[cfg(feature = "http")]
 pub use error::{
-    parsql_to_app_error, parsql_to_app_error_detailed, parsql_to_crud_error, ParsqlErrorBuilder,
-    ParsqlErrorExt, ParsqlErrorMapper, ParsqlResultExt,
+    parsql_to_app_error, parsql_to_app_error_detailed, replay_to_app_error, ParsqlErrorBuilder,
+    ParsqlErrorMapper,
+};
+pub use error::{
+    parsql_to_crud_error, replay_to_parsql_error, ParsqlErrorExt, ParsqlResultExt, ReplayResultExt,
 };
 #[cfg(feature = "sqlite")]
 pub use health::AsyncSqliteProbe;
@@ -19,6 +24,7 @@ pub use health::AsyncSqliteProbe;
 pub use health::PgPoolProbe;
 #[cfg(feature = "scramdb")]
 pub use health::ScramDbProbe;
+pub use observability::{observe_query, QueryObserver};
 #[cfg(feature = "postgres")]
 pub use postgres::{
     ParsqlPostgresCrudStore, ParsqlPostgresIdempotencyStore, ParsqlPostgresOutboxStore,

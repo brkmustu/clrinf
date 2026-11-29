@@ -377,7 +377,7 @@ fn render_ejected_handler(
 ) -> String {
     let route_suffix = match op_snake {
         "create" | "get_list" => route_prefix.to_string(),
-        _ => format!("{route_prefix}/:id"),
+        _ => format!("{route_prefix}/{{id}}"),
     };
     let (http_method, axum_fn) = match op_snake {
         "create" => ("POST", "post"),

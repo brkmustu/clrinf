@@ -17,6 +17,10 @@ pub enum AuthError {
     InvalidToken(String),
     #[error("token expired")]
     TokenExpired,
+    #[error("session revoked")]
+    SessionRevoked,
+    #[error("forbidden: {0}")]
+    Forbidden(String),
     #[error("missing credentials")]
     MissingCredentials,
     #[error("auth error: {0}")]
@@ -94,4 +98,14 @@ pub trait RevocationChecker: Send + Sync + 'static {
         &self,
         token_id: &str,
     ) -> Pin<Box<dyn Future<Output = AuthResult<bool>> + Send + '_>>;
+}
+
+/// Stateful asynchronous session check executed after cryptographic token verification (for
+/// example verifying JTI revocation, device trust, or session binding before issuing a
+/// [`clrinf_adapters::VerifiedSession`]).
+pub trait SessionValidator<C: Send + Sync + 'static>: Send + Sync + 'static {
+    fn validate_session(
+        &self,
+        claims: &C,
+    ) -> Pin<Box<dyn Future<Output = AuthResult<()>> + Send + '_>>;
 }

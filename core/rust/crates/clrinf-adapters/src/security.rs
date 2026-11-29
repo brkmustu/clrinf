@@ -1,17 +1,18 @@
 use crate::AppError;
 use axum::{
-    async_trait,
     extract::{FromRequestParts, Request, State},
     http::{
-        header::{COOKIE, ORIGIN},
+        header::{CACHE_CONTROL, COOKIE, ORIGIN, PRAGMA, VARY},
         request::Parts,
-        HeaderMap,
+        HeaderMap, HeaderValue,
     },
     middleware::Next,
     response::{IntoResponse, Response},
 };
 use clrinf_core::{
-    auth::{AuthError, Claims, ClaimsContext, RevocationChecker, TypedTokenService},
+    auth::{
+        AuthError, Claims, ClaimsContext, RevocationChecker, SessionValidator, TypedTokenService,
+    },
     RequestContext,
 };
 use std::collections::HashSet;
@@ -187,13 +188,14 @@ pub fn extract_bearer_or_cookie(headers: &HeaderMap, cookie_name: Option<&str>) 
         .map(str::to_owned)
 }
 
-/// Generic configuration for [`typed_auth_middleware`] supporting custom claim types and
-/// optional token revocation checks.
+/// Generic configuration for [`typed_auth_middleware`] supporting custom claim types,
+/// optional token revocation checks, and active-session validation.
 pub struct TypedAuthConfig<T, C = Claims> {
     pub token_service: Arc<T>,
     pub cookie_name: Option<String>,
     pub enrich_context_tenant: bool,
     pub revocation_checker: Option<Arc<dyn RevocationChecker>>,
+    pub session_validator: Option<Arc<dyn SessionValidator<C>>>,
     _marker: PhantomData<fn() -> C>,
 }
 
@@ -207,6 +209,7 @@ impl<T, C> Clone for TypedAuthConfig<T, C> {
             cookie_name: self.cookie_name.clone(),
             enrich_context_tenant: self.enrich_context_tenant,
             revocation_checker: self.revocation_checker.clone(),
+            session_validator: self.session_validator.clone(),
             _marker: PhantomData,
         }
     }
@@ -219,6 +222,7 @@ impl<T, C> TypedAuthConfig<T, C> {
             cookie_name: None,
             enrich_context_tenant: true,
             revocation_checker: None,
+            session_validator: None,
             _marker: PhantomData,
         }
     }
@@ -241,6 +245,32 @@ impl<T, C> TypedAuthConfig<T, C> {
         self.revocation_checker = Some(checker);
         self
     }
+
+    /// Attaches a stateful [`SessionValidator`] executed after cryptographic token verification,
+    /// enabling handlers to require [`VerifiedSession<C>`].
+    pub fn with_session_validator(mut self, validator: Arc<dyn SessionValidator<C>>) -> Self {
+        self.session_validator = Some(validator);
+        self
+    }
+}
+
+#[derive(Clone)]
+struct VerifiedSessionMarker<C>(C);
+
+fn map_auth_error(err: AuthError) -> AppError {
+    match err {
+        AuthError::TokenExpired => {
+            AppError::unauthorized_code("TOKEN_EXPIRED", "Authentication token expired")
+        }
+        AuthError::SessionRevoked => {
+            AppError::unauthorized_code("TOKEN_REVOKED", "Authentication session has been revoked")
+        }
+        AuthError::Forbidden(msg) => AppError::forbidden_code("FORBIDDEN", msg),
+        AuthError::InvalidToken(_) | AuthError::MissingCredentials => {
+            AppError::unauthorized_code("INVALID_TOKEN", "Invalid authentication token")
+        }
+        AuthError::Other(msg) => AppError::Internal(msg),
+    }
 }
 
 async fn run_typed_auth<T, C>(cfg: TypedAuthConfig<T, C>, mut req: Request, next: Next) -> Response
@@ -258,17 +288,10 @@ where
 
     let claims = match cfg.token_service.verify_claims(&token).await {
         Ok(claims) => claims,
-        Err(AuthError::TokenExpired) => {
-            return AppError::unauthorized_code("TOKEN_EXPIRED", "Authentication token expired")
-                .into_response()
-        }
-        Err(AuthError::InvalidToken(_) | AuthError::MissingCredentials) => {
-            return AppError::unauthorized_code("INVALID_TOKEN", "Invalid authentication token")
-                .into_response()
-        }
-        Err(AuthError::Other(msg)) => return AppError::Internal(msg).into_response(),
+        Err(err) => return map_auth_error(err).into_response(),
     };
 
+    let mut session_verified_statefully = false;
     if let (Some(checker), Some(token_id)) = (&cfg.revocation_checker, claims.token_id()) {
         match checker.is_revoked(token_id).await {
             Ok(true) => {
@@ -278,9 +301,18 @@ where
                 )
                 .into_response()
             }
-            Ok(false) => {}
-            Err(err) => return AppError::Internal(err.to_string()).into_response(),
+            Ok(false) => {
+                session_verified_statefully = true;
+            }
+            Err(err) => return map_auth_error(err).into_response(),
         }
+    }
+
+    if let Some(validator) = &cfg.session_validator {
+        if let Err(err) = validator.validate_session(&claims).await {
+            return map_auth_error(err).into_response();
+        }
+        session_verified_statefully = true;
     }
 
     let mut enriched_ctx: Option<RequestContext> = None;
@@ -306,6 +338,10 @@ where
         }
     }
 
+    if session_verified_statefully {
+        req.extensions_mut()
+            .insert(VerifiedSessionMarker(claims.clone()));
+    }
     req.extensions_mut().insert(claims);
     let mut response = next.run(req).await;
     if let Some(ctx) = enriched_ctx {
@@ -358,7 +394,6 @@ impl<C> std::ops::Deref for Authenticated<C> {
     }
 }
 
-#[async_trait]
 impl<S, C> FromRequestParts<S> for Authenticated<C>
 where
     S: Send + Sync,
@@ -376,4 +411,178 @@ where
                 AppError::unauthorized_code("MISSING_CREDENTIALS", "Missing authenticated claims")
             })
     }
+}
+
+/// Fail-closed Axum extractor guaranteeing both cryptographic token verification AND stateful
+/// [`SessionValidator<C>`] / [`RevocationChecker`] validation have passed before the handler runs.
+///
+/// If the auth middleware was configured without any stateful session validator or revocation check,
+/// extraction fails closed with `500 SESSION_VALIDATOR_UNCONFIGURED`.
+#[derive(Clone, Debug)]
+pub struct VerifiedSession<C>(pub C);
+
+impl<C> VerifiedSession<C> {
+    pub fn into_inner(self) -> C {
+        self.0
+    }
+}
+
+impl<C> std::ops::Deref for VerifiedSession<C> {
+    type Target = C;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<S, C> FromRequestParts<S> for VerifiedSession<C>
+where
+    S: Send + Sync,
+    C: Clone + Send + Sync + 'static,
+{
+    type Rejection = AppError;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        if let Some(verified) = parts.extensions.get::<VerifiedSessionMarker<C>>() {
+            return Ok(Self(verified.0.clone()));
+        }
+        if parts.extensions.get::<C>().is_some() {
+            return Err(AppError::internal_code(
+                "SESSION_VALIDATOR_UNCONFIGURED",
+                "VerifiedSession requires SessionValidator or RevocationChecker in auth middleware",
+            ));
+        }
+        Err(AppError::unauthorized_code(
+            "MISSING_CREDENTIALS",
+            "Missing verified authentication session",
+        ))
+    }
+}
+
+/// `SameSite` policy for [`SessionCookieBuilder`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SameSite {
+    #[default]
+    Strict,
+    Lax,
+    None,
+}
+
+impl SameSite {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Strict => "Strict",
+            Self::Lax => "Lax",
+            Self::None => "None",
+        }
+    }
+}
+
+/// Builder for secure `Set-Cookie` session headers (`HttpOnly`, `Secure`, and `SameSite=Strict`
+/// enabled by default).
+#[derive(Clone, Debug)]
+pub struct SessionCookieBuilder {
+    name: String,
+    value: String,
+    http_only: bool,
+    secure: bool,
+    same_site: SameSite,
+    path: String,
+    domain: Option<String>,
+    max_age_secs: Option<i64>,
+}
+
+impl SessionCookieBuilder {
+    pub fn new(name: impl Into<String>, value: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            value: value.into(),
+            http_only: true,
+            secure: true,
+            same_site: SameSite::Strict,
+            path: "/".into(),
+            domain: None,
+            max_age_secs: None,
+        }
+    }
+
+    pub fn with_same_site(mut self, same_site: SameSite) -> Self {
+        self.same_site = same_site;
+        self
+    }
+
+    pub fn with_path(mut self, path: impl Into<String>) -> Self {
+        self.path = path.into();
+        self
+    }
+
+    pub fn with_domain(mut self, domain: impl Into<String>) -> Self {
+        self.domain = Some(domain.into());
+        self
+    }
+
+    pub fn with_max_age_secs(mut self, max_age_secs: i64) -> Self {
+        self.max_age_secs = Some(max_age_secs);
+        self
+    }
+
+    /// Explicit opt-out for plain HTTP local development (`http://localhost`).
+    pub fn insecure_for_local_dev(mut self) -> Self {
+        self.secure = false;
+        self
+    }
+
+    fn format_header_string(
+        &self,
+        value_override: Option<&str>,
+        max_age_override: Option<i64>,
+    ) -> String {
+        let value = value_override.unwrap_or(&self.value);
+        let mut attrs = vec![format!("{}={value}", self.name)];
+        attrs.push(format!("Path={}", self.path));
+        if let Some(domain) = &self.domain {
+            attrs.push(format!("Domain={domain}"));
+        }
+        if self.http_only {
+            attrs.push("HttpOnly".into());
+        }
+        if self.secure {
+            attrs.push("Secure".into());
+        }
+        attrs.push(format!("SameSite={}", self.same_site.as_str()));
+        if let Some(max_age) = max_age_override.or(self.max_age_secs) {
+            attrs.push(format!("Max-Age={max_age}"));
+        }
+        attrs.join("; ")
+    }
+
+    pub fn build_header_value(&self) -> Result<HeaderValue, AppError> {
+        HeaderValue::from_str(&self.format_header_string(None, None))
+            .map_err(|_| AppError::internal_code("INVALID_COOKIE_HEADER", "Invalid cookie header"))
+    }
+
+    /// Emits an expiration `Set-Cookie` header clearing the cookie immediately (`Max-Age=0`).
+    pub fn build_clear_header_value(&self) -> Result<HeaderValue, AppError> {
+        HeaderValue::from_str(&self.format_header_string(Some(""), Some(0)))
+            .map_err(|_| AppError::internal_code("INVALID_COOKIE_HEADER", "Invalid cookie header"))
+    }
+}
+
+/// Applies `Cache-Control: no-store`, `Pragma: no-cache`, and `Vary: Cookie, Authorization` to headers.
+pub fn apply_no_store_headers(headers: &mut HeaderMap) {
+    headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(PRAGMA, HeaderValue::from_static("no-cache"));
+    headers.insert(VARY, HeaderValue::from_static("Cookie, Authorization"));
+}
+
+/// Attaches `no-store` / `Pragma: no-cache` headers to an Axum [`Response`].
+pub fn with_no_store(mut response: Response) -> Response {
+    apply_no_store_headers(response.headers_mut());
+    response
+}
+
+/// Middleware marking all responses on a router with `Cache-Control: no-store`, `Pragma: no-cache`,
+/// and `Vary: Cookie, Authorization`.
+pub async fn no_store_middleware(req: Request, next: Next) -> Response {
+    with_no_store(next.run(req).await)
 }

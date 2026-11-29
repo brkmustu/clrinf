@@ -3,6 +3,9 @@ pub mod health;
 pub mod http;
 #[cfg(feature = "jwt-ed25519")]
 pub mod jwt_ed25519;
+#[cfg(feature = "jwt-ed25519-rust-crypto")]
+pub mod jwt_ed25519_pure;
+pub mod limits;
 pub mod memory;
 #[cfg(feature = "postgres")]
 pub mod postgres_crud;
@@ -10,6 +13,7 @@ pub mod postgres_crud;
 pub mod postgres_idempotency;
 #[cfg(feature = "postgres")]
 pub mod postgres_outbox;
+pub mod runtime;
 pub mod security;
 #[cfg(feature = "sqlite")]
 pub mod sqlite_crud;
@@ -26,6 +30,11 @@ pub use http::{
 };
 #[cfg(feature = "jwt-ed25519")]
 pub use jwt_ed25519::Ed25519TokenService;
+#[cfg(all(feature = "jwt-ed25519-rust-crypto", not(feature = "jwt-ed25519")))]
+pub use jwt_ed25519_pure::PureEd25519TokenService as Ed25519TokenService;
+#[cfg(feature = "jwt-ed25519-rust-crypto")]
+pub use jwt_ed25519_pure::PureEd25519TokenService;
+pub use limits::{ConcurrencyGuard, KeyedConnectionLimiter, KeyedConnectionPermit};
 pub use memory::MemoryWorkflowStore;
 #[cfg(feature = "postgres")]
 pub use postgres_crud::PostgresCrudStore;
@@ -33,10 +42,12 @@ pub use postgres_crud::PostgresCrudStore;
 pub use postgres_idempotency::PostgresIdempotencyStore;
 #[cfg(feature = "postgres")]
 pub use postgres_outbox::PostgresOutboxStore;
+pub use runtime::{graceful_shutdown_signal, ServiceBuilder};
 pub use security::{
-    auth_middleware, extract_bearer_or_cookie, extract_bearer_token, extract_cookie_token,
-    origin_allowlist_middleware, typed_auth_middleware, AuthConfig, Authenticated,
-    MissingOriginPolicy, OriginAllowlist, TypedAuthConfig,
+    apply_no_store_headers, auth_middleware, extract_bearer_or_cookie, extract_bearer_token,
+    extract_cookie_token, no_store_middleware, origin_allowlist_middleware, typed_auth_middleware,
+    with_no_store, AuthConfig, Authenticated, MissingOriginPolicy, OriginAllowlist, SameSite,
+    SessionCookieBuilder, TypedAuthConfig, VerifiedSession,
 };
 #[cfg(feature = "sqlite")]
 pub use sqlite_crud::SqliteCrudStore;

@@ -1,5 +1,6 @@
+#[cfg(feature = "http")]
 use clrinf_adapters::AppError;
-use clrinf_core::crud::CrudError;
+use clrinf_core::{crud::CrudError, replay::ReplayError};
 use parsql_core::error::{DbErrorKind, ParsqlError};
 
 fn is_unique_violation(msg: &str) -> bool {
@@ -9,6 +10,7 @@ fn is_unique_violation(msg: &str) -> bool {
         || lower.contains("23505")
 }
 
+#[cfg(feature = "http")]
 fn is_unique_error(err: &ParsqlError) -> bool {
     match err {
         ParsqlError::Constraint { kind, .. } => {
@@ -20,6 +22,7 @@ fn is_unique_error(err: &ParsqlError) -> bool {
     }
 }
 
+#[cfg(feature = "http")]
 fn is_validation_error(err: &ParsqlError) -> bool {
     match err {
         ParsqlError::Constraint { kind, .. } => matches!(
@@ -36,6 +39,7 @@ fn is_validation_error(err: &ParsqlError) -> bool {
     }
 }
 
+#[cfg(feature = "http")]
 fn is_unavailable_error(err: &ParsqlError) -> bool {
     match err {
         ParsqlError::ConnectionPool(_) => true,
@@ -48,6 +52,7 @@ fn is_unavailable_error(err: &ParsqlError) -> bool {
 
 /// Converts a [`ParsqlError`] into a safe, non-leaking HTTP [`AppError`] while logging
 /// internal database diagnostics with `tracing::error!`.
+#[cfg(feature = "http")]
 pub fn parsql_to_app_error(err: ParsqlError) -> AppError {
     if matches!(err, ParsqlError::NotFound) {
         return AppError::NotFound("Requested record was not found".into());
@@ -70,6 +75,7 @@ pub fn parsql_to_app_error(err: ParsqlError) -> AppError {
 
 /// Converts a [`ParsqlError`] into an HTTP [`AppError`] including raw database details
 /// (intended only for opt-in development/internal diagnostics).
+#[cfg(feature = "http")]
 pub fn parsql_to_app_error_detailed(err: ParsqlError) -> AppError {
     match err {
         ParsqlError::NotFound => AppError::NotFound("Requested record was not found".into()),
@@ -123,6 +129,67 @@ pub fn parsql_to_crud_error(err: ParsqlError) -> CrudError {
     }
 }
 
+/// Lossless conversion from [`ReplayError`] into [`ParsqlError`], preserving SQLSTATE codes,
+/// constraint kinds, and retryable/pool availability semantics instead of flattening to strings.
+pub fn replay_to_parsql_error(err: ReplayError) -> ParsqlError {
+    match err {
+        ReplayError::Unavailable(msg) => ParsqlError::ConnectionPool(msg),
+        ReplayError::Database {
+            message,
+            sqlstate,
+            retryable,
+        } => match sqlstate.as_deref() {
+            Some("23505" | "1555" | "2067") => ParsqlError::Constraint {
+                kind: DbErrorKind::UniqueViolation,
+                sqlstate,
+                constraint: None,
+                message,
+            },
+            Some("40001" | "40P01") => ParsqlError::Constraint {
+                kind: DbErrorKind::SerializationFailure,
+                sqlstate,
+                constraint: None,
+                message,
+            },
+            Some("55P03" | "5" | "6") => ParsqlError::Constraint {
+                kind: DbErrorKind::Busy,
+                sqlstate,
+                constraint: None,
+                message,
+            },
+            _ if retryable => ParsqlError::ConnectionPool(message),
+            _ => ParsqlError::Database(message),
+        },
+        ReplayError::Other(msg) => ParsqlError::Database(msg),
+    }
+}
+
+/// Converts a [`ReplayError`] cleanly into an [`AppError`] without leaking raw SQL internals.
+#[cfg(feature = "http")]
+pub fn replay_to_app_error(err: ReplayError) -> AppError {
+    parsql_to_app_error(replay_to_parsql_error(err))
+}
+
+/// Extension helpers for `ReplayResult<T>` to preserve structured error semantics into [`ParsqlError`]
+/// and [`AppError`].
+pub trait ReplayResultExt<T> {
+    fn into_parsql_error(self) -> Result<T, ParsqlError>;
+    #[cfg(feature = "http")]
+    fn into_app_error(self) -> Result<T, AppError>;
+}
+
+impl<T> ReplayResultExt<T> for Result<T, ReplayError> {
+    fn into_parsql_error(self) -> Result<T, ParsqlError> {
+        self.map_err(replay_to_parsql_error)
+    }
+
+    #[cfg(feature = "http")]
+    fn into_app_error(self) -> Result<T, AppError> {
+        self.map_err(replay_to_app_error)
+    }
+}
+
+#[cfg(feature = "http")]
 #[derive(Default)]
 struct ErrorOverrides {
     conflict: Option<(String, String)>,
@@ -131,6 +198,7 @@ struct ErrorOverrides {
     unavailable: Option<(String, String)>,
 }
 
+#[cfg(feature = "http")]
 impl ErrorOverrides {
     fn apply(self, err: ParsqlError) -> AppError {
         if matches!(err, ParsqlError::NotFound) {
@@ -168,11 +236,13 @@ impl ErrorOverrides {
 }
 
 /// Value-based fluent builder for converting a [`ParsqlError`] into a domain-coded [`AppError`].
+#[cfg(feature = "http")]
 pub struct ParsqlErrorBuilder {
     err: ParsqlError,
     overrides: ErrorOverrides,
 }
 
+#[cfg(feature = "http")]
 impl ParsqlErrorBuilder {
     pub fn new(err: ParsqlError) -> Self {
         Self {
@@ -212,11 +282,13 @@ impl ParsqlErrorBuilder {
 
 /// Fluent mapper for turning `Result<T, ParsqlError>` into domain-coded HTTP [`AppError`]
 /// without repeating `map_db_err` helpers in every service.
+#[cfg(feature = "http")]
 pub struct ParsqlErrorMapper<T> {
     result: Result<T, ParsqlError>,
     overrides: ErrorOverrides,
 }
 
+#[cfg(feature = "http")]
 impl<T> ParsqlErrorMapper<T> {
     pub fn new(result: Result<T, ParsqlError>) -> Self {
         Self {
@@ -253,17 +325,22 @@ impl<T> ParsqlErrorMapper<T> {
 
 /// Value-level extension trait for mapping [`ParsqlError`] directly into `clrinf` errors.
 pub trait ParsqlErrorExt {
+    #[cfg(feature = "http")]
     fn into_app_error(self) -> AppError;
+    #[cfg(feature = "http")]
     fn into_app_error_detailed(self) -> AppError;
     fn into_crud_error(self) -> CrudError;
+    #[cfg(feature = "http")]
     fn into_app_error_builder(self) -> ParsqlErrorBuilder;
 }
 
 impl ParsqlErrorExt for ParsqlError {
+    #[cfg(feature = "http")]
     fn into_app_error(self) -> AppError {
         parsql_to_app_error(self)
     }
 
+    #[cfg(feature = "http")]
     fn into_app_error_detailed(self) -> AppError {
         parsql_to_app_error_detailed(self)
     }
@@ -272,6 +349,7 @@ impl ParsqlErrorExt for ParsqlError {
         parsql_to_crud_error(self)
     }
 
+    #[cfg(feature = "http")]
     fn into_app_error_builder(self) -> ParsqlErrorBuilder {
         ParsqlErrorBuilder::new(self)
     }
@@ -279,17 +357,22 @@ impl ParsqlErrorExt for ParsqlError {
 
 /// Extension trait for mapping `parsql_core::error::ParsqlResult<T>` directly into `clrinf` errors.
 pub trait ParsqlResultExt<T> {
+    #[cfg(feature = "http")]
     fn into_app_error(self) -> Result<T, AppError>;
+    #[cfg(feature = "http")]
     fn into_app_error_detailed(self) -> Result<T, AppError>;
     fn into_crud_error(self) -> Result<T, CrudError>;
+    #[cfg(feature = "http")]
     fn map_parsql_err(self) -> ParsqlErrorMapper<T>;
 }
 
 impl<T> ParsqlResultExt<T> for Result<T, ParsqlError> {
+    #[cfg(feature = "http")]
     fn into_app_error(self) -> Result<T, AppError> {
         self.map_err(parsql_to_app_error)
     }
 
+    #[cfg(feature = "http")]
     fn into_app_error_detailed(self) -> Result<T, AppError> {
         self.map_err(parsql_to_app_error_detailed)
     }
@@ -298,6 +381,7 @@ impl<T> ParsqlResultExt<T> for Result<T, ParsqlError> {
         self.map_err(parsql_to_crud_error)
     }
 
+    #[cfg(feature = "http")]
     fn map_parsql_err(self) -> ParsqlErrorMapper<T> {
         ParsqlErrorMapper::new(self)
     }
@@ -306,11 +390,41 @@ impl<T> ParsqlResultExt<T> for Result<T, ParsqlError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::{body::to_bytes, http::StatusCode, response::IntoResponse};
-    use serde_json::Value;
 
+    #[test]
+    fn lossless_replay_error_preserves_sqlstate_and_retryability() {
+        let ser_err = ReplayError::database("deadlock", Some("40001".into()), true);
+        let mapped = Err::<(), _>(ser_err).into_parsql_error().unwrap_err();
+        assert!(matches!(
+            mapped,
+            ParsqlError::Constraint {
+                kind: DbErrorKind::SerializationFailure,
+                ..
+            }
+        ));
+
+        let uniq = ReplayError::database("dup key", Some("23505".into()), false);
+        assert!(matches!(
+            replay_to_parsql_error(uniq),
+            ParsqlError::Constraint {
+                kind: DbErrorKind::UniqueViolation,
+                ..
+            }
+        ));
+
+        let unavail = ReplayError::Unavailable("pool exhausted".into());
+        assert!(matches!(
+            replay_to_parsql_error(unavail),
+            ParsqlError::ConnectionPool(_)
+        ));
+    }
+
+    #[cfg(feature = "http")]
     #[tokio::test]
     async fn safe_app_error_hides_raw_sql_details_and_mapper_overrides_work() {
+        use axum::{body::to_bytes, http::StatusCode, response::IntoResponse};
+        use serde_json::Value;
+
         let leaked_attempt = parsql_to_app_error(ParsqlError::Database(
             "UNIQUE constraint failed: secret_devices.device_hash".into(),
         ))
@@ -360,7 +474,6 @@ mod tests {
         assert_eq!(p_body["error_code"], "DB_DOWN");
         assert_eq!(p_body["retryable"], true);
 
-        // Value-based ParsqlErrorExt::into_app_error_builder
         let direct_err = ParsqlError::NotFound
             .into_app_error_builder()
             .not_found("VAULT_MISSING", "Vault was not found")
@@ -371,5 +484,10 @@ mod tests {
             serde_json::from_slice(&to_bytes(d_resp.into_body(), 4096).await.unwrap()).unwrap();
         assert_eq!(dir_body["error_code"], "VAULT_MISSING");
         assert_eq!(dir_body["message"], "Vault was not found");
+
+        let replay_app = Err::<(), _>(ReplayError::Unavailable("down".into()))
+            .into_app_error()
+            .unwrap_err();
+        assert_eq!(replay_app.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 }
