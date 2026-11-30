@@ -100,14 +100,14 @@ impl McpServer {
 
     pub fn handle_request(&self, request: &Value) -> Result<Option<Value>> {
         let mut response = self.handle_request_inner(request)?;
-        if request.get("method").and_then(|m| m.as_str()) == Some("tools/list") && self.profile != McpProfile::Full {
-            if let Some(tools) = response
+        if request.get("method").and_then(|m| m.as_str()) == Some("tools/list")
+            && self.profile != McpProfile::Full
+            && let Some(tools) = response
                 .as_mut()
                 .and_then(|r| r.pointer_mut("/result/tools"))
                 .and_then(|t| t.as_array_mut())
-            {
-                tools.retain(|t| t["name"].as_str().is_some_and(|n| self.profile.allows(n)));
-            }
+        {
+            tools.retain(|t| t["name"].as_str().is_some_and(|n| self.profile.allows(n)));
         }
         Ok(response)
     }
@@ -781,8 +781,8 @@ impl McpServer {
                     .map(Path::new)
                     .unwrap_or(&default_tmpl);
 
-                let gen = Generator::new(tmpl_dir)?;
-                let created = gen.scaffold_otp(module, app, output_dir)?;
+                let codegen = Generator::new(tmpl_dir)?;
+                let created = codegen.scaffold_otp(module, app, output_dir)?;
                 let created_paths: Vec<String> = created.iter().map(|p| p.display().to_string()).collect();
 
                 Ok(json!({
@@ -807,18 +807,18 @@ impl McpServer {
                 let out_dir_str = args.get("output").and_then(|o| o.as_str()).unwrap_or("./generated");
                 let out_dir = Path::new(out_dir_str);
 
-                let gen = Generator::new(tmpl_dir)?;
+                let codegen = Generator::new(tmpl_dir)?;
                 if lang_arg.eq_ignore_ascii_case("all") {
                     let langs = ["rust", "csharp", "typescript", "elixir"];
                     let mut generated = Vec::new();
                     for l in &langs {
                         let target_out = out_dir.join(l);
-                        let count = gen.generate(schema_dir, l, &target_out)?;
+                        let count = codegen.generate(schema_dir, l, &target_out)?;
                         generated.push(json!({ "lang": l, "count": count, "dir": target_out.display().to_string() }));
                     }
                     Ok(json!({ "success": true, "targets": generated }))
                 } else {
-                    let count = gen.generate(schema_dir, lang_arg, out_dir)?;
+                    let count = codegen.generate(schema_dir, lang_arg, out_dir)?;
                     Ok(json!({ "success": true, "lang": lang_arg, "count": count, "dir": out_dir.display().to_string() }))
                 }
             }
@@ -1091,18 +1091,18 @@ impl McpServer {
                 let out_dir_str = args.get("output").and_then(|o| o.as_str()).unwrap_or("./generated-pubsub");
                 let out_dir = Path::new(out_dir_str);
 
-                let gen = Generator::new(tmpl_dir)?;
+                let codegen = Generator::new(tmpl_dir)?;
                 if lang_arg.eq_ignore_ascii_case("all") {
                     let langs = ["rust", "csharp", "typescript"];
                     let mut generated = Vec::new();
                     for l in &langs {
                         let target_out = out_dir.join(l);
-                        let count = gen.generate_pubsub(schema_dir, l, &target_out)?;
+                        let count = codegen.generate_pubsub(schema_dir, l, &target_out)?;
                         generated.push(json!({ "lang": l, "count": count, "dir": target_out.display().to_string() }));
                     }
                     Ok(json!({ "success": true, "targets": generated }))
                 } else {
-                    let count = gen.generate_pubsub(schema_dir, lang_arg, out_dir)?;
+                    let count = codegen.generate_pubsub(schema_dir, lang_arg, out_dir)?;
                     Ok(json!({ "success": true, "lang": lang_arg, "count": count, "dir": out_dir.display().to_string() }))
                 }
             }

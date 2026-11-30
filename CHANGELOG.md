@@ -5,6 +5,20 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [0.2.4] - 2026-11-29
+
+### Changed
+- **Layered `signed-token` Feature (`clrinf-adapters`):**
+  - Added the `signed-token` feature (`hmac-auth`, `dep:base64`) and layered `jwt-hs256-rust-crypto` on top of `signed-token` with zero new crate dependencies.
+
+### Added
+- **Multi-Tenant Subdomain Allowlist (`clrinf-adapters::security`):**
+  - Added `OriginAllowlist::allow_subdomains(bool)` and `OriginAllowlist::is_empty()` supporting scheme-locked subdomain matching while excluding `www.` fallback roots and rejecting path, userinfo, query, fragment, whitespace, and empty subdomain inputs.
+- **Zero-Panic `SignedPayloadToken` (`clrinf-adapters::security`):**
+  - Added `SignedPayloadToken` under `feature = "signed-token"` with volatile-scrubbed `SecretBytes` storage, `from_secret`, `from_derived_key` (HMAC-SHA256 domain separation), `sign_bytes`, `verify_bytes`, `sign_mac_hex`, and `verify_mac_hex`.
+- **Multi-Source Token Extraction Helpers (`clrinf-adapters::security`):**
+  - Added always-available `extract_header_token`, `extract_strict_bearer_token`, and `extract_query_param`.
+
 ## [0.2.3] - 2026-11-29
 
 ### Changed

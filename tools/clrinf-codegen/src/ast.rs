@@ -281,12 +281,12 @@ fn scan_lex(lang: SourceLang, src: &str, mask_strings: bool) -> String {
                     i = end;
                     continue;
                 }
-                if bytes[i] == b'\'' {
-                    if let Some(end) = rust_char_literal_end(src, i) {
-                        push_span(&mut out, &src[i..end], mask_strings);
-                        i = end;
-                        continue;
-                    }
+                if bytes[i] == b'\''
+                    && let Some(end) = rust_char_literal_end(src, i)
+                {
+                    push_span(&mut out, &src[i..end], mask_strings);
+                    i = end;
+                    continue;
                 }
             }
             SourceLang::CSharp => {
@@ -497,10 +497,10 @@ fn strip_rust_vis(s: &str) -> &str {
     let s = s.trim_start();
     if let Some(rest) = s.strip_prefix("pub") {
         let rest = rest.trim_start();
-        if rest.starts_with('(') {
-            if let Some(close) = rest.find(')') {
-                return rest[close + 1..].trim_start();
-            }
+        if rest.starts_with('(')
+            && let Some(close) = rest.find(')')
+        {
+            return rest[close + 1..].trim_start();
         }
         if s.starts_with("pub ") || s.starts_with("pub(") {
             return rest;

@@ -32,15 +32,31 @@ pub enum MissingOriginPolicy {
     AllowOnlyWithBearerAndNoCookie,
 }
 
-/// Exact origin allowlist for browser and WebSocket (CSWSH) request validation.
+/// Exact or subdomain-aware origin allowlist for browser and WebSocket (CSWSH) request validation.
 #[derive(Clone, Debug, Default)]
 pub struct OriginAllowlist {
     origins: HashSet<String>,
     missing_origin_policy: MissingOriginPolicy,
+    allow_subdomains: bool,
 }
 
 fn normalize_origin(origin: &str) -> String {
     origin.trim().trim_end_matches('/').to_ascii_lowercase()
+}
+
+fn split_scheme_host(origin: &str) -> Option<(&'static str, &str)> {
+    if let Some(host) = origin.strip_prefix("https://") {
+        Some(("https://", host))
+    } else if let Some(host) = origin.strip_prefix("http://") {
+        Some(("http://", host))
+    } else {
+        None
+    }
+}
+
+fn has_invalid_subdomain_chars(s: &str) -> bool {
+    s.chars()
+        .any(|c| matches!(c, '/' | '@' | '?' | '#') || c.is_whitespace())
 }
 
 impl OriginAllowlist {
@@ -57,11 +73,24 @@ impl OriginAllowlist {
         Self {
             origins: normalized,
             missing_origin_policy: MissingOriginPolicy::Deny,
+            allow_subdomains: false,
         }
     }
 
     pub fn from_csv(raw: &str) -> Self {
         Self::new(raw.split(','))
+    }
+
+    /// Returns `true` when no origins are configured in the allowlist.
+    pub fn is_empty(&self) -> bool {
+        self.origins.is_empty()
+    }
+
+    /// Configures whether subdomains of non-`www.` configured origins are permitted when exact
+    /// matching fails.
+    pub fn allow_subdomains(mut self, allow: bool) -> Self {
+        self.allow_subdomains = allow;
+        self
     }
 
     /// Configures whether requests without an `Origin` header are permitted.
@@ -82,7 +111,37 @@ impl OriginAllowlist {
 
     pub fn is_allowed(&self, origin: &str) -> bool {
         let normalized = normalize_origin(origin);
-        !normalized.is_empty() && self.origins.contains(&normalized)
+        if normalized.is_empty() {
+            return false;
+        }
+        if self.origins.contains(&normalized) {
+            return true;
+        }
+        if !self.allow_subdomains {
+            return false;
+        }
+        for allowed in &self.origins {
+            let Some((scheme, root_host)) = split_scheme_host(allowed) else {
+                continue;
+            };
+            if root_host.is_empty()
+                || root_host.starts_with("www.")
+                || has_invalid_subdomain_chars(root_host)
+            {
+                continue;
+            }
+            let Some(rest) = normalized.strip_prefix(scheme) else {
+                continue;
+            };
+            let suffix = format!(".{root_host}");
+            let Some(sub) = rest.strip_suffix(&suffix) else {
+                continue;
+            };
+            if !sub.is_empty() && !has_invalid_subdomain_chars(sub) {
+                return true;
+            }
+        }
+        false
     }
 
     /// Validates `Origin` (and `Authorization` / `Cookie` under [`MissingOriginPolicy`])
@@ -186,6 +245,58 @@ pub fn extract_bearer_or_cookie(headers: &HeaderMap, cookie_name: Option<&str>) 
     cookie_name
         .and_then(|name| extract_cookie_token(headers, name))
         .map(str::to_owned)
+}
+
+/// Extracts a non-empty trimmed token from the named HTTP header without panicking.
+pub fn extract_header_token<'a>(headers: &'a HeaderMap, header_name: &str) -> Option<&'a str> {
+    let raw = headers.get(header_name)?.to_str().ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
+/// Strictly extracts a Bearer token from the `Authorization` header.
+///
+/// Returns `Ok(None)` when `Authorization` is absent, `Ok(Some(token))` when the exact
+/// `"Bearer "` prefix is present with a non-empty token, and `Err(AuthError::InvalidToken(_))`
+/// when the header is non-UTF-8, malformed, or empty.
+pub fn extract_strict_bearer_token(headers: &HeaderMap) -> Result<Option<&str>, AuthError> {
+    let Some(value) = headers.get(axum::http::header::AUTHORIZATION) else {
+        return Ok(None);
+    };
+    let raw = value
+        .to_str()
+        .map_err(|_| AuthError::InvalidToken("Invalid Authorization header".into()))?;
+    let Some(token) = raw.strip_prefix("Bearer ") else {
+        return Err(AuthError::InvalidToken(
+            "Invalid Bearer header format".into(),
+        ));
+    };
+    let trimmed = token.trim();
+    if trimmed.is_empty() {
+        return Err(AuthError::InvalidToken(
+            "Invalid Bearer header format".into(),
+        ));
+    }
+    Ok(Some(trimmed))
+}
+
+/// Extracts the value of the first matching key from a URL query string without percent-decoding.
+pub fn extract_query_param<'a>(query: &'a str, keys: &[&str]) -> Option<&'a str> {
+    for pair in query.split('&') {
+        for &key in keys {
+            if key.is_empty() {
+                continue;
+            }
+            if let Some(val) = pair.strip_prefix(key).and_then(|rest| rest.strip_prefix('=')) {
+                return Some(val);
+            }
+        }
+    }
+    None
 }
 
 /// Generic configuration for [`typed_auth_middleware`] supporting custom claim types,
@@ -340,27 +451,27 @@ where
     }
 
     let mut enriched_ctx: Option<RequestContext> = None;
-    if cfg.enrich_context_tenant {
-        if let Some(tenant_id) = claims.tenant_id().filter(|t| !t.is_empty()) {
-            let updated_ctx = match req.extensions().get::<RequestContext>() {
-                Some(existing) => existing.with_tenant(tenant_id),
-                None => RequestContext::root(tenant_id),
-            };
-            match updated_ctx {
-                Ok(ctx) => {
-                    enriched_ctx = Some(ctx.clone());
-                    req.extensions_mut().insert(ctx);
+    if cfg.enrich_context_tenant
+        && let Some(tenant_id) = claims.tenant_id().filter(|t| !t.is_empty())
+    {
+        let updated_ctx = match req.extensions().get::<RequestContext>() {
+            Some(existing) => existing.with_tenant(tenant_id),
+            None => RequestContext::root(tenant_id),
+        };
+        match updated_ctx {
+            Ok(ctx) => {
+                enriched_ctx = Some(ctx.clone());
+                req.extensions_mut().insert(ctx);
+            }
+            Err(err) => {
+                if !required {
+                    return next.run(req).await;
                 }
-                Err(err) => {
-                    if !required {
-                        return next.run(req).await;
-                    }
-                    return AppError::unauthorized_code(
-                        "INVALID_TENANT_CLAIM",
-                        format!("Invalid tenant claim: {err}"),
-                    )
-                    .into_response();
-                }
+                return AppError::unauthorized_code(
+                    "INVALID_TENANT_CLAIM",
+                    format!("Invalid tenant claim: {err}"),
+                )
+                .into_response();
             }
         }
     }
@@ -762,12 +873,12 @@ impl CidrAllowlist {
                         allowlist.v4.push((u32::from(v4) & mask, mask));
                     }
                     std::net::IpAddr::V6(v6) if prefix <= 128 => {
-                        if let Some(mapped_v4) = v6.to_ipv4_mapped() {
-                            if prefix >= 96 {
-                                let mask = ipv4_netmask(prefix - 96);
-                                allowlist.v4.push((u32::from(mapped_v4) & mask, mask));
-                                continue;
-                            }
+                        if let Some(mapped_v4) = v6.to_ipv4_mapped()
+                            && prefix >= 96
+                        {
+                            let mask = ipv4_netmask(prefix - 96);
+                            allowlist.v4.push((u32::from(mapped_v4) & mask, mask));
+                            continue;
                         }
                         let mask = ipv6_netmask(prefix);
                         allowlist.v6.push((u128::from(v6) & mask, mask));
@@ -823,7 +934,15 @@ mod hmac_auth_impl {
     use sha2::Sha256;
     use std::fmt;
 
-    type HmacSha256 = Hmac<Sha256>;
+    pub(super) type HmacSha256 = Hmac<Sha256>;
+
+    pub(super) fn scrub_bytes(bytes: &mut [u8]) {
+        for b in bytes {
+            // Volatile write prevents dead-store elimination on drop without requiring `zeroize`.
+            unsafe { std::ptr::write_volatile(b, 0) };
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    }
 
     #[derive(Clone)]
     pub(crate) struct SecretBytes(Vec<u8>);
@@ -840,15 +959,11 @@ mod hmac_auth_impl {
 
     impl Drop for SecretBytes {
         fn drop(&mut self) {
-            for b in &mut self.0 {
-                // Volatile write prevents dead-store elimination on drop without requiring `zeroize`.
-                unsafe { std::ptr::write_volatile(b, 0) };
-            }
-            std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+            scrub_bytes(&mut self.0);
         }
     }
 
-    fn hex_encode_lower(bytes: &[u8]) -> String {
+    pub(super) fn hex_encode_lower(bytes: &[u8]) -> String {
         const HEX: &[u8; 16] = b"0123456789abcdef";
         let mut out = String::with_capacity(bytes.len() * 2);
         for &b in bytes {
@@ -867,7 +982,7 @@ mod hmac_auth_impl {
         }
     }
 
-    fn hex_decode_32(raw: &str) -> Option<[u8; 32]> {
+    pub(super) fn hex_decode_32(raw: &str) -> Option<[u8; 32]> {
         let bytes = raw.as_bytes();
         if bytes.len() != 64 {
             return None;
@@ -1072,7 +1187,130 @@ mod hmac_auth_impl {
     }
 }
 
+#[cfg(feature = "signed-token")]
+mod signed_token_impl {
+    use super::hmac_auth_impl::{
+        hex_decode_32, hex_encode_lower, scrub_bytes, HmacSha256, SecretBytes,
+    };
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+    use clrinf_core::auth::{AuthError, AuthResult};
+    use hmac::{KeyInit, Mac};
+    use sha2::{Digest, Sha256};
+    use std::fmt;
+
+    /// Zero-panic HMAC-SHA256 payload signer and verifier backed by volatile-scrubbed key bytes.
+    #[derive(Clone)]
+    pub struct SignedPayloadToken {
+        key: SecretBytes,
+    }
+
+    impl fmt::Debug for SignedPayloadToken {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_struct("SignedPayloadToken").finish_non_exhaustive()
+        }
+    }
+
+    impl SignedPayloadToken {
+        /// Creates a [`SignedPayloadToken`] directly from non-empty secret bytes.
+        pub fn from_secret(secret: impl AsRef<[u8]>) -> AuthResult<Self> {
+            let raw = secret.as_ref();
+            if raw.is_empty() {
+                return Err(AuthError::Other(
+                    "Signed token secret must not be empty".into(),
+                ));
+            }
+            Ok(Self {
+                key: SecretBytes::new(raw.to_vec()),
+            })
+        }
+
+        /// Derives a domain-separated 32-byte key via `HMAC-SHA256(secret, domain_label)`.
+        pub fn from_derived_key(secret: impl AsRef<[u8]>, domain_label: &[u8]) -> AuthResult<Self> {
+            let raw = secret.as_ref();
+            if raw.is_empty() || domain_label.is_empty() {
+                return Err(AuthError::Other(
+                    "Signed token secret and domain label must not be empty".into(),
+                ));
+            }
+            let mut mac = HmacSha256::new_from_slice(raw)
+                .map_err(|e| AuthError::Other(format!("Invalid HMAC secret: {e}")))?;
+            mac.update(domain_label);
+            let derived = mac.finalize().into_bytes();
+            Ok(Self {
+                key: SecretBytes::new(derived.to_vec()),
+            })
+        }
+
+        fn new_mac(&self) -> HmacSha256 {
+            let mut block_key = hmac::digest::Key::<HmacSha256>::default();
+            let raw = self.key.as_slice();
+            if raw.len() <= block_key.len() {
+                block_key[..raw.len()].copy_from_slice(raw);
+            } else {
+                let hashed = Sha256::digest(raw);
+                block_key[..hashed.len()].copy_from_slice(&hashed);
+            }
+            let mac = HmacSha256::new(&block_key);
+            scrub_bytes(block_key.as_mut_slice());
+            mac
+        }
+
+        fn compute_mac(&self, payload: &[u8]) -> [u8; 32] {
+            let mut mac = self.new_mac();
+            mac.update(payload);
+            mac.finalize().into_bytes().into()
+        }
+
+        /// Signs `payload` and returns `"{base64url_no_pad(payload)}.{base64url_no_pad(mac)}"`.
+        pub fn sign_bytes(&self, payload: &[u8]) -> String {
+            let tag = self.compute_mac(payload);
+            format!(
+                "{}.{}",
+                URL_SAFE_NO_PAD.encode(payload),
+                URL_SAFE_NO_PAD.encode(tag)
+            )
+        }
+
+        /// Verifies a signed token produced by [`Self::sign_bytes`] and returns the decoded payload.
+        pub fn verify_bytes(&self, token: &str) -> AuthResult<Vec<u8>> {
+            let (payload_b64, sig_b64) = token
+                .split_once('.')
+                .ok_or_else(|| AuthError::InvalidToken("Malformed signed token".into()))?;
+            let payload = URL_SAFE_NO_PAD.decode(payload_b64.as_bytes()).map_err(|_| {
+                AuthError::InvalidToken("Invalid signed token payload encoding".into())
+            })?;
+            let sig = URL_SAFE_NO_PAD.decode(sig_b64.as_bytes()).map_err(|_| {
+                AuthError::InvalidToken("Invalid signed token signature encoding".into())
+            })?;
+            let mut mac = self.new_mac();
+            mac.update(&payload);
+            mac.verify_slice(&sig)
+                .map_err(|_| AuthError::InvalidToken("Invalid signed token signature".into()))?;
+            Ok(payload)
+        }
+
+        /// Computes `HMAC-SHA256(key, payload)` and returns a 64-char lowercase hex string.
+        pub fn sign_mac_hex(&self, payload: &[u8]) -> String {
+            let tag = self.compute_mac(payload);
+            hex_encode_lower(&tag)
+        }
+
+        /// Verifies a 64-character hex HMAC-SHA256 signature over `payload`.
+        pub fn verify_mac_hex(&self, payload: &[u8], sig_hex: &str) -> AuthResult<()> {
+            let sig_bytes = hex_decode_32(sig_hex.trim()).ok_or_else(|| {
+                AuthError::InvalidToken("Invalid signed token signature hex".into())
+            })?;
+            let mut mac = self.new_mac();
+            mac.update(payload);
+            mac.verify_slice(&sig_bytes)
+                .map_err(|_| AuthError::InvalidToken("Invalid signed token signature".into()))
+        }
+    }
+}
+
 #[cfg(feature = "jwt-hs256-rust-crypto")]
 pub(crate) use hmac_auth_impl::SecretBytes;
 #[cfg(feature = "hmac-auth")]
 pub use hmac_auth_impl::{canonical_signing_string, HmacRequestAuth};
+#[cfg(feature = "signed-token")]
+pub use signed_token_impl::SignedPayloadToken;

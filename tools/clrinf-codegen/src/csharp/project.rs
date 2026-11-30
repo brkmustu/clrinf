@@ -43,21 +43,21 @@ pub fn sync_crud_build_settings(
         files_modified.push(props_path);
     }
 
-    if manifest.project.dispatcher == Dispatcher::MediatorNet {
-        if let Some(csproj) = find_main_csproj(project_path) {
-            let original = fs::read_to_string(&csproj).unwrap_or_default();
-            let mut updated = original.clone();
-            if !updated.contains("Include=\"Mediator.Net\"") {
-                updated = upsert_item_group_entry(
-                    &updated,
-                    "<PackageReference Include=\"Mediator.Net\" Version=\"1.2.0\" />",
-                );
-            }
-            if updated != original {
-                fs::write(&csproj, &updated)
-                    .with_context(|| format!("Failed to write {}", csproj.display()))?;
-                files_modified.push(csproj);
-            }
+    if manifest.project.dispatcher == Dispatcher::MediatorNet
+        && let Some(csproj) = find_main_csproj(project_path)
+    {
+        let original = fs::read_to_string(&csproj).unwrap_or_default();
+        let mut updated = original.clone();
+        if !updated.contains("Include=\"Mediator.Net\"") {
+            updated = upsert_item_group_entry(
+                &updated,
+                "<PackageReference Include=\"Mediator.Net\" Version=\"1.2.0\" />",
+            );
+        }
+        if updated != original {
+            fs::write(&csproj, &updated)
+                .with_context(|| format!("Failed to write {}", csproj.display()))?;
+            files_modified.push(csproj);
         }
     }
 
@@ -85,11 +85,11 @@ fn find_main_csproj(project_path: &Path) -> Option<PathBuf> {
 fn upsert_property(xml: &str, name: &str, value: &str) -> String {
     let open = format!("<{name}>");
     let close = format!("</{name}>");
-    if let Some(start) = xml.find(&open) {
-        if let Some(end) = xml[start..].find(&close) {
-            let end = start + end + close.len();
-            return format!("{}{}{}{}{}", &xml[..start], open, value, close, &xml[end..]);
-        }
+    if let Some(start) = xml.find(&open)
+        && let Some(end) = xml[start..].find(&close)
+    {
+        let end = start + end + close.len();
+        return format!("{}{}{}{}{}", &xml[..start], open, value, close, &xml[end..]);
     }
 
     let block = format!("  <PropertyGroup>\n    <{name}>{value}</{name}>\n  </PropertyGroup>\n");
@@ -206,10 +206,10 @@ profile = "{}"
         }
     }
 
-    if opts.pattern == PatternStyle::Aot {
-        if let Ok(manifest) = ProjectManifest::from_toml(&toml_content) {
-            let _ = sync_crud_build_settings(&project_dir, &manifest)?;
-        }
+    if opts.pattern == PatternStyle::Aot
+        && let Ok(manifest) = ProjectManifest::from_toml(&toml_content)
+    {
+        let _ = sync_crud_build_settings(&project_dir, &manifest)?;
     }
 
     Ok(CreateProjectResult {

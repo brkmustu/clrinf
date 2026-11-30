@@ -1,7 +1,7 @@
 # Minimal Rust
 
 Standalone, standard-library-only application service / modular monolith starter.
-Requires Rust and Cargo (edition 2021 support); no package download is needed.
+Requires Rust and Cargo (edition 2024 support); no package download is needed.
 
 From this directory:
 

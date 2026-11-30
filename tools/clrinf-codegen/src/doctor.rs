@@ -66,17 +66,16 @@ pub fn run_with_fix(root: &Path, fix: bool) -> DoctorReport {
     let mut fixed = Vec::new();
     if fix {
         let rules_pre = Rules::load(root).ok().flatten();
-        if let Ok(dry) = agents::sync(root, rules_pre.as_ref(), true) {
-            if dry.iter().any(|(_, s)| *s != Status::Unchanged) {
-                if let Ok(applied) = agents::sync(root, rules_pre.as_ref(), false) {
-                    for (path, status) in applied {
-                        if status != Status::Unchanged {
-                            fixed.push(format!(
-                                "Synced agent instruction file: {}",
-                                path.strip_prefix(root).unwrap_or(&path).display()
-                            ));
-                        }
-                    }
+        if let Ok(dry) = agents::sync(root, rules_pre.as_ref(), true)
+            && dry.iter().any(|(_, s)| *s != Status::Unchanged)
+            && let Ok(applied) = agents::sync(root, rules_pre.as_ref(), false)
+        {
+            for (path, status) in applied {
+                if status != Status::Unchanged {
+                    fixed.push(format!(
+                        "Synced agent instruction file: {}",
+                        path.strip_prefix(root).unwrap_or(&path).display()
+                    ));
                 }
             }
         }

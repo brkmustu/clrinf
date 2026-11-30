@@ -1,7 +1,7 @@
 [package]
 name = "clrinf-adapters"
-version = "0.2.3"
-edition = "2021"
+version = "0.2.4"
+edition = "2024"
 license = "Apache-2.0"
 description = "Axum transport and persistence adapters for clrinf-core"
 
@@ -12,7 +12,8 @@ postgres = ["dep:deadpool-postgres", "dep:tokio-postgres"]
 jwt-ed25519 = ["dep:jsonwebtoken", "dep:ring"]
 jwt-ed25519-rust-crypto = ["dep:ed25519-dalek", "dep:base64", "dep:getrandom"]
 hmac-auth = ["dep:hmac", "dep:sha2"]
-jwt-hs256-rust-crypto = ["hmac-auth", "dep:base64"]
+signed-token = ["hmac-auth", "dep:base64"]
+jwt-hs256-rust-crypto = ["signed-token"]
 
 [dependencies]
 clrinf-core = { path = "../clrinf-core" }

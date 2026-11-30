@@ -61,10 +61,11 @@ fn list_or_none(items: &[String]) -> String {
 }
 
 fn strip_version(title: &str) -> String {
-    if let Some(pos) = title.rfind('V') {
-        if pos > 0 && title[pos + 1..].chars().all(|c| c.is_ascii_digit()) {
-            return title[..pos].to_string();
-        }
+    if let Some(pos) = title.rfind('V')
+        && pos > 0
+        && title[pos + 1..].chars().all(|c| c.is_ascii_digit())
+    {
+        return title[..pos].to_string();
     }
     title.to_string()
 }

@@ -123,10 +123,10 @@ impl<T: CrudEntity> CrudStore<T> for PostgresCrudStore<T> {
             let raw: String = row
                 .try_get(0)
                 .map_err(|e| CrudError::Storage(format!("Failed to decode payload: {e}")))?;
-            if let Some(ref n) = needle {
-                if !raw.to_ascii_lowercase().contains(n) {
-                    continue;
-                }
+            if let Some(ref n) = needle
+                && !raw.to_ascii_lowercase().contains(n)
+            {
+                continue;
             }
             let entity: T = serde_json::from_str(&raw)
                 .map_err(|e| CrudError::Storage(format!("Failed to decode entity JSON: {e}")))?;
@@ -202,13 +202,13 @@ impl<T: CrudEntity> CrudStore<T> for PostgresCrudStore<T> {
                 .map_err(|e| CrudError::Storage(format!("Failed to decode payload: {e}")))?;
             let existing: T = serde_json::from_str(&existing_raw)
                 .map_err(|e| CrudError::Storage(format!("Failed to decode entity: {e}")))?;
-            if let Some(curr_version) = existing.version() {
-                if next_version <= curr_version {
-                    return Err(CrudError::Conflict(format!(
-                        "stale version for entity '{}': expected > {curr_version}, got {next_version}",
-                        entity.id()
-                    )));
-                }
+            if let Some(curr_version) = existing.version()
+                && next_version <= curr_version
+            {
+                return Err(CrudError::Conflict(format!(
+                    "stale version for entity '{}': expected > {curr_version}, got {next_version}",
+                    entity.id()
+                )));
             }
             let update_sql = format!(
                 "UPDATE {} SET payload = $3 WHERE tenant_id = $1 AND id = $2",

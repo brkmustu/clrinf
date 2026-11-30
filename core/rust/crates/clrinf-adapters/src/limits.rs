@@ -88,13 +88,13 @@ pub struct KeyedConnectionPermit {
 
 impl Drop for KeyedConnectionPermit {
     fn drop(&mut self) {
-        if let Ok(mut guard) = self.counts.lock() {
-            if let Some(count) = guard.get_mut(&self.key) {
-                if *count <= 1 {
-                    guard.remove(&self.key);
-                } else {
-                    *count -= 1;
-                }
+        if let Ok(mut guard) = self.counts.lock()
+            && let Some(count) = guard.get_mut(&self.key)
+        {
+            if *count <= 1 {
+                guard.remove(&self.key);
+            } else {
+                *count -= 1;
             }
         }
     }

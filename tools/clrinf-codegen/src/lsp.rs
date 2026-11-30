@@ -30,14 +30,14 @@ pub fn read_message<R: BufRead>(reader: &mut R) -> Result<Option<Value>> {
         if trimmed.is_empty() {
             break;
         }
-        if let Some((name, value)) = trimmed.split_once(':') {
-            if name.trim().eq_ignore_ascii_case("content-length") {
-                let len: usize = value
-                    .trim()
-                    .parse()
-                    .context("Invalid LSP Content-Length header")?;
-                content_length = Some(len);
-            }
+        if let Some((name, value)) = trimmed.split_once(':')
+            && name.trim().eq_ignore_ascii_case("content-length")
+        {
+            let len: usize = value
+                .trim()
+                .parse()
+                .context("Invalid LSP Content-Length header")?;
+            content_length = Some(len);
         }
     }
 
@@ -63,14 +63,14 @@ fn percent_decode(input: &str) -> String {
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
-                if let Ok(val) = u8::from_str_radix(hex, 16) {
-                    out.push(val);
-                    i += 3;
-                    continue;
-                }
-            }
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3])
+            && let Ok(val) = u8::from_str_radix(hex, 16)
+        {
+            out.push(val);
+            i += 3;
+            continue;
         }
         out.push(bytes[i]);
         i += 1;
@@ -190,10 +190,9 @@ pub fn run_io<R: BufRead, W: Write>(
                             .and_then(|v| v.as_str())
                             .map(PathBuf::from)
                     })
+                    && init_path.exists()
                 {
-                    if init_path.exists() {
-                        workspace_root = init_path;
-                    }
+                    workspace_root = init_path;
                 }
                 if let Some(req_id) = id {
                     write_message(
@@ -234,10 +233,10 @@ pub fn run_io<R: BufRead, W: Write>(
             }
             "exit" => break,
             "textDocument/didOpen" | "textDocument/didSave" => {
-                if let Some(uri) = msg.pointer("/params/textDocument/uri").and_then(|v| v.as_str()) {
-                    if let Some(notif) = publish_diagnostics_for(&workspace_root, uri) {
-                        write_message(&mut writer, &notif)?;
-                    }
+                if let Some(uri) = msg.pointer("/params/textDocument/uri").and_then(|v| v.as_str())
+                    && let Some(notif) = publish_diagnostics_for(&workspace_root, uri)
+                {
+                    write_message(&mut writer, &notif)?;
                 }
             }
             "textDocument/didClose" => {

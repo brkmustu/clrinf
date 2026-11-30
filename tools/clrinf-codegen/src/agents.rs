@@ -16,12 +16,12 @@ pub enum Status {
 }
 
 fn upsert_block(existing: &str, block: &str) -> String {
-    if let (Some(start), Some(end)) = (existing.find(BLOCK_START), existing.find(BLOCK_END)) {
-        if end > start {
-            let after = &existing[end + BLOCK_END.len()..];
-            let after = after.strip_prefix('\n').unwrap_or(after);
-            return format!("{}{}{}", &existing[..start], block, after);
-        }
+    if let (Some(start), Some(end)) = (existing.find(BLOCK_START), existing.find(BLOCK_END))
+        && end > start
+    {
+        let after = &existing[end + BLOCK_END.len()..];
+        let after = after.strip_prefix('\n').unwrap_or(after);
+        return format!("{}{}{}", &existing[..start], block, after);
     }
     if existing.trim().is_empty() {
         return block.to_string();

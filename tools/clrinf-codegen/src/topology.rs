@@ -242,10 +242,11 @@ impl TopologyValidator {
     }
 
     fn strip_version(title: &str) -> String {
-        if let Some(pos) = title.rfind('V') {
-            if pos > 0 && title[pos + 1..].chars().all(|c| c.is_ascii_digit()) {
-                return title[..pos].to_string();
-            }
+        if let Some(pos) = title.rfind('V')
+            && pos > 0
+            && title[pos + 1..].chars().all(|c| c.is_ascii_digit())
+        {
+            return title[..pos].to_string();
         }
         title.to_string()
     }
@@ -259,13 +260,13 @@ impl TopologyValidator {
         let files = discover_files(upcasters_dir, &["yaml", "yml"])?;
         for file in files {
             let content = std::fs::read_to_string(&file)?;
-            if let Ok(yaml) = serde_yaml::from_str::<serde_yaml::Value>(&content) {
-                if let (Some(from), Some(to)) = (
+            if let Ok(yaml) = serde_yaml::from_str::<serde_yaml::Value>(&content)
+                && let (Some(from), Some(to)) = (
                     yaml.get("from").and_then(|v| v.as_str()),
                     yaml.get("to").and_then(|v| v.as_str()),
-                ) {
-                    pairs.insert((from.to_string(), to.to_string()));
-                }
+                )
+            {
+                pairs.insert((from.to_string(), to.to_string()));
             }
         }
 

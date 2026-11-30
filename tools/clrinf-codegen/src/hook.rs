@@ -312,10 +312,10 @@ pub fn changed_files(root: &Path) -> Vec<PathBuf> {
         vec!["diff", "--name-only", "--relative", "HEAD"],
         vec!["ls-files", "--others", "--exclude-standard"],
     ] {
-        if let Ok(out) = Command::new("git").args(&args).current_dir(root).output() {
-            if out.status.success() {
-                names.extend(String::from_utf8_lossy(&out.stdout).lines().map(str::to_string));
-            }
+        if let Ok(out) = Command::new("git").args(&args).current_dir(root).output()
+            && out.status.success()
+        {
+            names.extend(String::from_utf8_lossy(&out.stdout).lines().map(str::to_string));
         }
     }
     names.sort();

@@ -119,15 +119,14 @@ impl<T: CrudEntity> CrudStore<T> for InMemoryCrudStore<T> {
                 entity.id()
             )));
         }
-        if let Some(next_version) = entity.version() {
-            if let Some(curr_version) = guard.get(&key).and_then(|e| e.version()) {
-                if next_version <= curr_version {
-                    return Err(CrudError::Conflict(format!(
-                        "stale version for entity '{}': expected > {curr_version}, got {next_version}",
-                        entity.id()
-                    )));
-                }
-            }
+        if let Some(next_version) = entity.version()
+            && let Some(curr_version) = guard.get(&key).and_then(|e| e.version())
+            && next_version <= curr_version
+        {
+            return Err(CrudError::Conflict(format!(
+                "stale version for entity '{}': expected > {curr_version}, got {next_version}",
+                entity.id()
+            )));
         }
         guard.insert(key, entity.clone());
         Ok(entity)
@@ -206,10 +205,10 @@ fn parse_if_match(headers: &HeaderMap) -> Result<Option<i64>, AppError> {
 }
 
 fn attach_etag<T: CrudEntity>(response: &mut Response, entity: &T) {
-    if let Some(version) = entity.version() {
-        if let Ok(val) = HeaderValue::from_str(&format!("\"{version}\"")) {
-            response.headers_mut().insert(ETAG, val);
-        }
+    if let Some(version) = entity.version()
+        && let Ok(val) = HeaderValue::from_str(&format!("\"{version}\""))
+    {
+        response.headers_mut().insert(ETAG, val);
     }
 }
 
@@ -298,16 +297,16 @@ async fn update_handler<T: CrudMetadata, S: CrudStore<T>>(
         .map_err(map_crud_error)?
         .ok_or_else(|| AppError::NotFound(format!("{} '{}' not found", T::ENTITY_NAME, raw_id)))?;
 
-    if let (Some(expected), Some(actual)) = (if_match, existing.version()) {
-        if expected != actual {
-            return Err(AppError::Conflict(format!(
-                "Version conflict for {} '{}': expected {}, current {}",
-                T::ENTITY_NAME,
-                raw_id,
-                expected,
-                actual
-            )));
-        }
+    if let (Some(expected), Some(actual)) = (if_match, existing.version())
+        && expected != actual
+    {
+        return Err(AppError::Conflict(format!(
+            "Version conflict for {} '{}': expected {}, current {}",
+            T::ENTITY_NAME,
+            raw_id,
+            expected,
+            actual
+        )));
     }
 
     let mut proposed = existing.clone();

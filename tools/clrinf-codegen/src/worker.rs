@@ -144,47 +144,45 @@ impl WorkerManager {
         let install_hint = "C# worker (.NET) not found. Install via 'dotnet tool install -g clrinfcs' or use 'core/csharp' in this monorepo.".to_string();
 
         // 1. Check if 'clrinfcs' is on PATH
-        if let Ok(output) = Command::new("clrinfcs").arg("--version").output() {
-            if output.status.success() {
-                let version = String::from_utf8_lossy(&output.stdout).trim().to_string();
-                return WorkerInfo {
-                    kind: WorkerKind::CSharp,
-                    name: "clrinfcs".to_string(),
-                    is_available: true,
-                    executable: "clrinfcs".to_string(),
-                    args_prefix: vec![],
-                    version: Some(version),
-                    install_hint,
-                };
-            }
+        if let Ok(output) = Command::new("clrinfcs").arg("--version").output()
+            && output.status.success()
+        {
+            let version = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            return WorkerInfo {
+                kind: WorkerKind::CSharp,
+                name: "clrinfcs".to_string(),
+                is_available: true,
+                executable: "clrinfcs".to_string(),
+                args_prefix: vec![],
+                version: Some(version),
+                install_hint,
+            };
         }
 
         // 2. Monorepo fallback: dotnet run --project <root>/core/csharp/src/ClrinfCS/ClrinfCS.csproj
         if let Some(ref root) = self.workspace_root {
             let csproj = root.join("core/csharp/src/ClrinfCS/ClrinfCS.csproj");
-            if csproj.is_file() {
-                // Check if dotnet exists
-                if let Ok(output) = Command::new("dotnet").arg("--version").output() {
-                    if output.status.success() {
-                        return WorkerInfo {
-                            kind: WorkerKind::CSharp,
-                            name: "core/csharp (workspace fallback)".to_string(),
-                            is_available: true,
-                            executable: "dotnet".to_string(),
-                            args_prefix: vec![
-                                "run".to_string(),
-                                "--project".to_string(),
-                                csproj.display().to_string(),
-                                "--".to_string(),
-                            ],
-                            version: Some(format!(
-                                "dotnet {}",
-                                String::from_utf8_lossy(&output.stdout).trim()
-                            )),
-                            install_hint,
-                        };
-                    }
-                }
+            if csproj.is_file()
+                && let Ok(output) = Command::new("dotnet").arg("--version").output()
+                && output.status.success()
+            {
+                return WorkerInfo {
+                    kind: WorkerKind::CSharp,
+                    name: "core/csharp (workspace fallback)".to_string(),
+                    is_available: true,
+                    executable: "dotnet".to_string(),
+                    args_prefix: vec![
+                        "run".to_string(),
+                        "--project".to_string(),
+                        csproj.display().to_string(),
+                        "--".to_string(),
+                    ],
+                    version: Some(format!(
+                        "dotnet {}",
+                        String::from_utf8_lossy(&output.stdout).trim()
+                    )),
+                    install_hint,
+                };
             }
         }
 
@@ -203,48 +201,47 @@ impl WorkerManager {
         let install_hint = "Rust worker not found. Install via 'cargo install --path core/rust/crates/clrinf-cli' or use 'core/rust' in this monorepo.".to_string();
 
         // 1. Check if 'clrinfrs' is on PATH
-        if let Ok(output) = Command::new("clrinfrs").arg("--version").output() {
-            if output.status.success() {
-                let version = String::from_utf8_lossy(&output.stdout).trim().to_string();
-                return WorkerInfo {
-                    kind: WorkerKind::Rust,
-                    name: "clrinfrs".to_string(),
-                    is_available: true,
-                    executable: "clrinfrs".to_string(),
-                    args_prefix: vec![],
-                    version: Some(version),
-                    install_hint,
-                };
-            }
+        if let Ok(output) = Command::new("clrinfrs").arg("--version").output()
+            && output.status.success()
+        {
+            let version = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            return WorkerInfo {
+                kind: WorkerKind::Rust,
+                name: "clrinfrs".to_string(),
+                is_available: true,
+                executable: "clrinfrs".to_string(),
+                args_prefix: vec![],
+                version: Some(version),
+                install_hint,
+            };
         }
 
         // 2. Monorepo fallback: cargo run --manifest-path <root>/core/rust/Cargo.toml -p clrinf-cli --
         if let Some(ref root) = self.workspace_root {
             let cargo_toml = root.join("core/rust/Cargo.toml");
-            if cargo_toml.is_file() {
-                if let Ok(output) = Command::new("cargo").arg("--version").output() {
-                    if output.status.success() {
-                        return WorkerInfo {
-                            kind: WorkerKind::Rust,
-                            name: "core/rust (workspace fallback)".to_string(),
-                            is_available: true,
-                            executable: "cargo".to_string(),
-                            args_prefix: vec![
-                                "run".to_string(),
-                                "--manifest-path".to_string(),
-                                cargo_toml.display().to_string(),
-                                "-p".to_string(),
-                                "clrinf-cli".to_string(),
-                                "--".to_string(),
-                            ],
-                            version: Some(format!(
-                                "cargo {}",
-                                String::from_utf8_lossy(&output.stdout).trim()
-                            )),
-                            install_hint,
-                        };
-                    }
-                }
+            if cargo_toml.is_file()
+                && let Ok(output) = Command::new("cargo").arg("--version").output()
+                && output.status.success()
+            {
+                return WorkerInfo {
+                    kind: WorkerKind::Rust,
+                    name: "core/rust (workspace fallback)".to_string(),
+                    is_available: true,
+                    executable: "cargo".to_string(),
+                    args_prefix: vec![
+                        "run".to_string(),
+                        "--manifest-path".to_string(),
+                        cargo_toml.display().to_string(),
+                        "-p".to_string(),
+                        "clrinf-cli".to_string(),
+                        "--".to_string(),
+                    ],
+                    version: Some(format!(
+                        "cargo {}",
+                        String::from_utf8_lossy(&output.stdout).trim()
+                    )),
+                    install_hint,
+                };
             }
         }
 
@@ -628,8 +625,8 @@ impl WorkerManager {
                 };
 
                 let desc = format!("Validates {rule_name} on {entity_name}");
-                let gen = crate::generator::Generator::new(&templates_dir)?;
-                let files = gen.scaffold_rule_csharp(
+                let codegen = crate::generator::Generator::new(&templates_dir)?;
+                let files = codegen.scaffold_rule_csharp(
                     rule_name,
                     entity,
                     error_code,
@@ -705,8 +702,8 @@ impl WorkerManager {
                     .unwrap_or_else(|| PathBuf::from("./tools/clrinf-codegen/templates"));
 
                 if templates_dir.is_dir() {
-                    let gen = crate::generator::Generator::new(&templates_dir)?;
-                    let files = gen.scaffold_rule_elixir(rule_name, entity, error_code, None, &t_dir)?;
+                    let codegen = crate::generator::Generator::new(&templates_dir)?;
+                    let files = codegen.scaffold_rule_elixir(rule_name, entity, error_code, None, &t_dir)?;
                     let created_names: Vec<String> =
                         files.iter().map(|f| f.display().to_string()).collect();
                     Ok(WorkerExecutionResult {
@@ -815,9 +812,9 @@ impl WorkerManager {
                     .unwrap_or_else(|| PathBuf::from("./tools/clrinf-codegen/templates"));
 
                 if templates_dir.is_dir() {
-                    let gen = crate::generator::Generator::new(&templates_dir)?;
+                    let codegen = crate::generator::Generator::new(&templates_dir)?;
                     let out_path = target_dir.join("lib");
-                    let files = gen.scaffold_otp(module_name, "app", &out_path)?;
+                    let files = codegen.scaffold_otp(module_name, "app", &out_path)?;
                     let created_names: Vec<String> =
                         files.iter().map(|f| f.display().to_string()).collect();
                     Ok(WorkerExecutionResult {

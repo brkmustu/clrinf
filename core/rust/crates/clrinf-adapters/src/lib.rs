@@ -49,10 +49,13 @@ pub use postgres_outbox::PostgresOutboxStore;
 pub use runtime::{graceful_shutdown_signal, ServiceBuilder};
 #[cfg(feature = "hmac-auth")]
 pub use security::{canonical_signing_string, HmacRequestAuth};
+#[cfg(feature = "signed-token")]
+pub use security::SignedPayloadToken;
 pub use security::{
     apply_no_store_headers, auth_middleware, constant_time_eq, extract_bearer_or_cookie,
-    extract_bearer_token, extract_cookie_token, is_valid_sha256_hex, no_store_middleware,
-    normalize_ip, normalize_ip_str, optional_typed_auth_middleware, origin_allowlist_middleware,
+    extract_bearer_token, extract_cookie_token, extract_header_token, extract_query_param,
+    extract_strict_bearer_token, is_valid_sha256_hex, no_store_middleware, normalize_ip,
+    normalize_ip_str, optional_typed_auth_middleware, origin_allowlist_middleware,
     typed_auth_middleware, with_no_store, AuthConfig, Authenticated, CidrAllowlist,
     MissingOriginPolicy, OptionalAuthenticated, OptionalVerifiedSession, OriginAllowlist, SameSite,
     SessionCookieBuilder, TypedAuthConfig, VerifiedSession, EMPTY_SHA256_HEX,

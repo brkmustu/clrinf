@@ -1,7 +1,7 @@
 [package]
 name = "clrinf-auth"
 version = "0.1.0"
-edition = "2021"
+edition = "2024"
 description = "Configurable credential authentication, RS256 JWT/JWKS, and declarative authorization"
 
 [lib]

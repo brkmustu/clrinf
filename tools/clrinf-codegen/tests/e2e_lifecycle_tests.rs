@@ -21,7 +21,7 @@ fn test_e2e_rust_lifecycle() {
     let cargo_toml = project_dir.join("Cargo.toml");
     fs::write(
         &cargo_toml,
-        "[package]\nname = \"store_backend\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        "[package]\nname = \"store_backend\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
     )
     .unwrap();
 
@@ -613,7 +613,7 @@ fn test_adopt_module_raw_into_rust_crate() {
         r#"[package]
 name = "inventory-worker"
 version = "0.1.0"
-edition = "2021"
+edition = "2024"
 "#,
     )
     .unwrap();
@@ -786,7 +786,7 @@ fn test_adopt_builtin_crm_suite_wired_into_rust() {
         r#"[package]
 name = "crm-service"
 version = "0.1.0"
-edition = "2021"
+edition = "2024"
 "#,
     )
     .unwrap();

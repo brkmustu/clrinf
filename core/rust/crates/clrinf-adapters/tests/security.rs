@@ -1252,3 +1252,228 @@ fn hmac_request_auth_canonical_signing_verification_and_edge_cases() {
         Err(AuthError::InvalidToken(_))
     ));
 }
+
+#[test]
+fn origin_allowlist_subdomains_and_is_empty_work() {
+    use axum::http::HeaderMap;
+
+    let empty = OriginAllowlist::from_csv(" ,  ");
+    assert!(empty.is_empty());
+    assert!(!empty.allow_subdomains(true).is_allowed("https://korteks.space"));
+
+    // Default allow_subdomains == false preserves exact matching
+    let exact_only = OriginAllowlist::from_csv("https://korteks.space");
+    assert!(!exact_only.is_empty());
+    assert!(exact_only.is_allowed("https://korteks.space"));
+    assert!(!exact_only.is_allowed("https://alice.korteks.space"));
+
+    // Multi-tenant subdomain matching
+    let multi = OriginAllowlist::from_csv("https://korteks.space, https://www.other.example")
+        .allow_subdomains(true);
+    assert!(multi.is_allowed("https://korteks.space"));
+    assert!(multi.is_allowed("https://alice.korteks.space"));
+    assert!(multi.is_allowed("HTTPS://ALICE.KORTEKS.SPACE/"));
+    assert!(multi.is_allowed("https://a.b.korteks.space"));
+
+    // www. configured root allows exact match only, never subdomain fallback
+    assert!(multi.is_allowed("https://www.other.example"));
+    assert!(!multi.is_allowed("https://sub.www.other.example"));
+    assert!(!multi.is_allowed("https://sub.other.example"));
+
+    // Scheme mismatch, suffix trap, path/userinfo/query/fragment/whitespace/empty subdomain rejections
+    assert!(!multi.is_allowed("http://alice.korteks.space"));
+    assert!(!multi.is_allowed("https://notkorteks.space"));
+    assert!(!multi.is_allowed("https://.korteks.space"));
+    assert!(!multi.is_allowed("https://alice.korteks.space/evil"));
+    assert!(!multi.is_allowed("https://evil.com/alice.korteks.space"));
+    assert!(!multi.is_allowed("https://evil.com@alice.korteks.space"));
+    assert!(!multi.is_allowed("https://evil.com?alice.korteks.space"));
+    assert!(!multi.is_allowed("https://evil.com#alice.korteks.space"));
+    assert!(!multi.is_allowed("https://alice .korteks.space"));
+
+    // Empty host in allowlist never matches
+    let malformed = OriginAllowlist::new(["https://"]).allow_subdomains(true);
+    assert!(!malformed.is_allowed("https://foo."));
+
+    // Works through validate_headers as well
+    let mut hdrs = HeaderMap::new();
+    hdrs.insert("origin", "https://tenant1.korteks.space".parse().unwrap());
+    assert!(multi.validate_headers(&hdrs).is_ok());
+}
+
+#[test]
+fn multi_source_token_extraction_helpers_work() {
+    use axum::http::{HeaderMap, HeaderValue};
+    use clrinf_adapters::security::{
+        extract_header_token, extract_query_param, extract_strict_bearer_token,
+    };
+    use clrinf_core::auth::AuthError;
+
+    // extract_header_token
+    let mut headers = HeaderMap::new();
+    assert_eq!(extract_header_token(&headers, "x-api-key"), None);
+
+    headers.insert("x-api-key", HeaderValue::from_static("   "));
+    assert_eq!(extract_header_token(&headers, "x-api-key"), None);
+
+    headers.insert("x-bad-utf8", HeaderValue::from_bytes(b"tok\xff").unwrap());
+    assert_eq!(extract_header_token(&headers, "x-bad-utf8"), None);
+
+    headers.insert("x-api-key", HeaderValue::from_static("  secret-123  "));
+    assert_eq!(
+        extract_header_token(&headers, "X-Api-Key"),
+        Some("secret-123")
+    );
+
+    // extract_strict_bearer_token
+    let empty_headers = HeaderMap::new();
+    assert!(matches!(
+        extract_strict_bearer_token(&empty_headers),
+        Ok(None)
+    ));
+
+    let mut non_utf8 = HeaderMap::new();
+    non_utf8.insert(
+        "authorization",
+        HeaderValue::from_bytes(b"Bearer \xff").unwrap(),
+    );
+    assert!(matches!(
+        extract_strict_bearer_token(&non_utf8),
+        Err(AuthError::InvalidToken(_))
+    ));
+
+    for bad_header in ["Basic dXNlcjpwYXNz", "bearer abc", "Bearer", "Bearer   "] {
+        let mut h = HeaderMap::new();
+        h.insert("authorization", bad_header.parse().unwrap());
+        assert!(
+            matches!(
+                extract_strict_bearer_token(&h),
+                Err(AuthError::InvalidToken(_))
+            ),
+            "expected InvalidToken for {bad_header:?}"
+        );
+    }
+
+    let mut valid_bearer = HeaderMap::new();
+    valid_bearer.insert("authorization", "Bearer  tok.123  ".parse().unwrap());
+    assert_eq!(
+        extract_strict_bearer_token(&valid_bearer).unwrap(),
+        Some("tok.123")
+    );
+
+    // extract_query_param
+    assert_eq!(extract_query_param("", &["token"]), None);
+    assert_eq!(extract_query_param("a=1&b=2", &["token"]), None);
+    assert_eq!(
+        extract_query_param("other_token=x&token_id=y&token=real-tok", &["token"]),
+        Some("real-tok")
+    );
+    assert_eq!(
+        extract_query_param("foo=1&access_token=abc==&bar=2", &["token", "access_token"]),
+        Some("abc==")
+    );
+    assert_eq!(
+        extract_query_param(
+            "token=first&access_token=second",
+            &["access_token", "token"]
+        ),
+        Some("first")
+    );
+}
+
+#[cfg(feature = "signed-token")]
+#[test]
+fn signed_payload_token_roundtrip_domain_separation_and_tampering() {
+    use clrinf_adapters::SignedPayloadToken;
+    use clrinf_core::auth::AuthError;
+
+    assert!(SignedPayloadToken::from_secret(b"").is_err());
+    assert!(SignedPayloadToken::from_derived_key(b"", b"session-cookie").is_err());
+    assert!(SignedPayloadToken::from_derived_key(b"master-secret", b"").is_err());
+
+    // Short, 32-byte, and >64-byte secrets all sign & verify cleanly without panicking
+    for secret in [
+        b"short-key".as_slice(),
+        b"exact-32-byte-secret-key-0123456".as_slice(),
+        b"very-long-secret-exceeding-sha256-64-byte-block-size-0123456789abcdef0123456789abcdef"
+            .as_slice(),
+    ] {
+        let signer = SignedPayloadToken::from_secret(secret).unwrap();
+        let debug_str = format!("{signer:?}");
+        assert!(!debug_str.contains("short-key"));
+        assert!(!debug_str.contains("exact-32-byte"));
+
+        for payload in [b"".as_slice(), b"{\"uid\":42,\"role\":\"admin\"}".as_slice()] {
+            let tok = signer.sign_bytes(payload);
+            let decoded = signer.verify_bytes(&tok).unwrap();
+            assert_eq!(decoded, payload);
+
+            let hex_sig = signer.sign_mac_hex(payload);
+            assert_eq!(hex_sig.len(), 64);
+            assert!(signer.verify_mac_hex(payload, &hex_sig).is_ok());
+            assert!(signer
+                .verify_mac_hex(payload, &hex_sig.to_ascii_uppercase())
+                .is_ok());
+        }
+    }
+
+    // Domain separation between derived keys and raw secret
+    let master = b"shared-master-secret-for-key-derivation";
+    let raw = SignedPayloadToken::from_secret(master).unwrap();
+    let domain_a = SignedPayloadToken::from_derived_key(master, b"ws-ticket").unwrap();
+    let domain_a_same = SignedPayloadToken::from_derived_key(master, b"ws-ticket").unwrap();
+    let domain_b = SignedPayloadToken::from_derived_key(master, b"csrf-token").unwrap();
+
+    let ticket = domain_a.sign_bytes(b"user:99");
+    assert_eq!(domain_a_same.verify_bytes(&ticket).unwrap(), b"user:99");
+    assert!(matches!(
+        domain_b.verify_bytes(&ticket),
+        Err(AuthError::InvalidToken(_))
+    ));
+    assert!(matches!(
+        raw.verify_bytes(&ticket),
+        Err(AuthError::InvalidToken(_))
+    ));
+
+    let mac_a = domain_a.sign_mac_hex(b"user:99");
+    assert!(domain_a_same.verify_mac_hex(b"user:99", &mac_a).is_ok());
+    assert!(matches!(
+        domain_b.verify_mac_hex(b"user:99", &mac_a),
+        Err(AuthError::InvalidToken(_))
+    ));
+
+    // Malformed & tampered tokens fail closed
+    for bad_tok in ["nodot", "a.b.c", "!!!.aaa", "YQ.!!!", "YQ.AAAA"] {
+        assert!(matches!(
+            domain_a.verify_bytes(bad_tok),
+            Err(AuthError::InvalidToken(_))
+        ));
+    }
+    let (p_b64, s_b64) = ticket.split_once('.').unwrap();
+    let tampered_payload = format!("dXNlcjo5OA.{s_b64}"); // "user:98"
+    assert!(matches!(
+        domain_a.verify_bytes(&tampered_payload),
+        Err(AuthError::InvalidToken(_))
+    ));
+    let mut sig_chars: Vec<char> = s_b64.chars().collect();
+    sig_chars[0] = if sig_chars[0] == 'A' { 'B' } else { 'A' };
+    let tampered_sig = format!("{p_b64}.{}", sig_chars.into_iter().collect::<String>());
+    assert!(matches!(
+        domain_a.verify_bytes(&tampered_sig),
+        Err(AuthError::InvalidToken(_))
+    ));
+
+    // Tampered hex MACs
+    assert!(matches!(
+        domain_a.verify_mac_hex(b"user:98", &mac_a),
+        Err(AuthError::InvalidToken(_))
+    ));
+    assert!(matches!(
+        domain_a.verify_mac_hex(b"user:99", "deadbeef"),
+        Err(AuthError::InvalidToken(_))
+    ));
+    assert!(matches!(
+        domain_a.verify_mac_hex(b"user:99", &format!("{}g", &mac_a[..63])),
+        Err(AuthError::InvalidToken(_))
+    ));
+}

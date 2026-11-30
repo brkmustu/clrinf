@@ -1,7 +1,7 @@
 [package]
 name = "clrinf-parsql"
-version = "0.2.3"
-edition = "2021"
+version = "0.2.4"
+edition = "2024"
 license = "Apache-2.0"
 description = "Official parsql persistence adapters (OutboxStore, IdempotencyStore, CrudStore, error mapping) for clrinf"
 
@@ -14,8 +14,8 @@ scramdb = ["postgres", "dep:parsql-scramdb"]
 scramdb-tls = ["scramdb", "parsql-scramdb/tls"]
 
 [dependencies]
-clrinf-core = { version = "0.2.3", path = "../clrinf-core" }
-clrinf-adapters = { version = "0.2.3", path = "../clrinf-adapters", default-features = false, optional = true }
+clrinf-core = { version = "0.2.4", path = "../clrinf-core" }
+clrinf-adapters = { version = "0.2.4", path = "../clrinf-adapters", default-features = false, optional = true }
 parsql-core = { version = "0.6.6", registry = "local" }
 parsql-sqlite = { version = "0.6.6", registry = "local", features = ["tokio"], optional = true }
 rusqlite = { version = "0.37.0", features = ["bundled"], optional = true }

@@ -30,14 +30,14 @@ impl KampanyaMotoru {
                     continue;
                 }
 
-                if let Some(maks) = k.maksimum_kullanim_sayisi {
-                    if k.toplam_kullanim_sayisi >= maks {
-                        reddedilenler.push(RedGerekcesi {
-                            kod: kod.clone(),
-                            sebep: "Kampanya maksimum kullanım kotası dolmuştur.".to_string(),
-                        });
-                        continue;
-                    }
+                if let Some(maks) = k.maksimum_kullanim_sayisi
+                    && k.toplam_kullanim_sayisi >= maks
+                {
+                    reddedilenler.push(RedGerekcesi {
+                        kod: kod.clone(),
+                        sebep: "Kampanya maksimum kullanım kotası dolmuştur.".to_string(),
+                    });
+                    continue;
                 }
 
                 if istek.sepet_tutari < k.minimum_sepet_tutari {

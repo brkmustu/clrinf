@@ -274,10 +274,10 @@ impl<C> PureEd25519TokenService<C> {
             return Err(AuthError::TokenExpired);
         }
 
-        if let Some(nbf) = payload_val.get("nbf").and_then(Value::as_i64) {
-            if now_secs.saturating_add(leeway) < nbf {
-                return Err(AuthError::InvalidToken("Token not yet valid (nbf)".into()));
-            }
+        if let Some(nbf) = payload_val.get("nbf").and_then(Value::as_i64)
+            && now_secs.saturating_add(leeway) < nbf
+        {
+            return Err(AuthError::InvalidToken("Token not yet valid (nbf)".into()));
         }
 
         if let Some(expected_iss) = &self.issuer {

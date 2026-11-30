@@ -1,7 +1,7 @@
 [package]
 name = "clrinf-macros"
-version = "0.2.3"
-edition = "2021"
+version = "0.2.4"
+edition = "2024"
 license = "Apache-2.0"
 description = "Compile-time CRUD DTO and route metadata proc-macros for clrinf-core"
 

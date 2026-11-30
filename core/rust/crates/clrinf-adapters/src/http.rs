@@ -413,10 +413,10 @@ fn error_response_with(
             (status, Json(payload)).into_response()
         }
     };
-    if let Some(secs) = retry_after {
-        if let Ok(val) = HeaderValue::from_str(&secs.to_string()) {
-            response.headers_mut().insert(RETRY_AFTER, val);
-        }
+    if let Some(secs) = retry_after
+        && let Ok(val) = HeaderValue::from_str(&secs.to_string())
+    {
+        response.headers_mut().insert(RETRY_AFTER, val);
     }
     response
 }
@@ -575,10 +575,10 @@ pub async fn context_middleware_with(
             );
         }
     }
-    if config.propagate_headers {
-        if let Err(error) = propagate_context(response.headers_mut(), &final_context) {
-            return AppError::Internal(error.to_string()).into_response();
-        }
+    if config.propagate_headers
+        && let Err(error) = propagate_context(response.headers_mut(), &final_context)
+    {
+        return AppError::Internal(error.to_string()).into_response();
     }
     response
 }

@@ -167,13 +167,14 @@ impl AuthorizationService for MultiTenantCedarAuthorizer {
 
             for op in &required {
                 // 1. Multi-Tenant İzolasyon Kontrolü (Default Tenant Guard)
-                if let Some(ref res_tenant) = op.resource_tenant_id {
-                    if res_tenant != &claims.tenant_id && !is_platform_admin {
-                        return Ok(AuthzDecision::tenant_violation(
-                            &claims.tenant_id,
-                            res_tenant,
-                        ));
-                    }
+                if let Some(ref res_tenant) = op.resource_tenant_id
+                    && res_tenant != &claims.tenant_id
+                    && !is_platform_admin
+                {
+                    return Ok(AuthzDecision::tenant_violation(
+                        &claims.tenant_id,
+                        res_tenant,
+                    ));
                 }
 
                 // PlatformAdmin tüm izin kurallarını bypass eder

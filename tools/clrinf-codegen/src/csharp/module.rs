@@ -307,21 +307,22 @@ public static class {module_name}Module
                 files_modified.push(prog.clone());
             } else {
                 // If top-level statements: check if builder.Services exists
-                if let Ok(content) = fs::read_to_string(prog) {
-                    if content.contains("builder.Services") && !content.contains(&wire_line) {
-                        let mut new_lines = Vec::new();
-                        let mut inserted = false;
-                        for line in content.lines() {
-                            new_lines.push(line.to_string());
-                            if !inserted && (line.contains("var app = builder.Build();") || line.contains("app = builder.Build();")) {
-                                new_lines.insert(new_lines.len() - 1, format!("builder.Services.Add{}Module();", module_name));
-                                inserted = true;
-                            }
+                if let Ok(content) = fs::read_to_string(prog)
+                    && content.contains("builder.Services")
+                    && !content.contains(&wire_line)
+                {
+                    let mut new_lines = Vec::new();
+                    let mut inserted = false;
+                    for line in content.lines() {
+                        new_lines.push(line.to_string());
+                        if !inserted && (line.contains("var app = builder.Build();") || line.contains("app = builder.Build();")) {
+                            new_lines.insert(new_lines.len() - 1, format!("builder.Services.Add{}Module();", module_name));
+                            inserted = true;
                         }
-                        if inserted {
-                            let _ = fs::write(prog, new_lines.join("\n"));
-                            files_modified.push(prog.clone());
-                        }
+                    }
+                    if inserted {
+                        let _ = fs::write(prog, new_lines.join("\n"));
+                        files_modified.push(prog.clone());
                     }
                 }
             }

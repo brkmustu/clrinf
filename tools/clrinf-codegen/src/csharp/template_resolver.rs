@@ -69,20 +69,19 @@ impl<'a> TemplateResolver<'a> {
         let mut loaded_any = false;
 
         for dir in &dirs {
-            if dir.is_dir() {
-                if let Ok(entries) = std::fs::read_dir(dir) {
-                    for entry in entries.flatten() {
-                        let path = entry.path();
-                        if path.is_file() && path.extension().and_then(|s| s.to_str()) == Some("tera") {
-                            if let Some(file_name) = path.file_name().and_then(|s| s.to_str()) {
-                                if !tera.get_template_names().any(|name| name == file_name) {
-                                    if let Ok(content) = std::fs::read_to_string(&path) {
-                                        tera.add_raw_template(file_name, &content)?;
-                                        loaded_any = true;
-                                    }
-                                }
-                            }
-                        }
+            if dir.is_dir()
+                && let Ok(entries) = std::fs::read_dir(dir)
+            {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.is_file()
+                        && path.extension().and_then(|s| s.to_str()) == Some("tera")
+                        && let Some(file_name) = path.file_name().and_then(|s| s.to_str())
+                        && !tera.get_template_names().any(|name| name == file_name)
+                        && let Ok(content) = std::fs::read_to_string(&path)
+                    {
+                        tera.add_raw_template(file_name, &content)?;
+                        loaded_any = true;
                     }
                 }
             }

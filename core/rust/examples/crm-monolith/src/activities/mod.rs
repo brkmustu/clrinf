@@ -84,15 +84,14 @@ impl BusinessRule<LogActivityCommand> for CannotLogActivityOnLostDealRule {
         context: &LogActivityCommand,
         _request_context: &RequestContext,
     ) -> RuleResult {
-        if let Some(ref deal_id) = context.deal_id {
-            if let Some(deal) = self.deal_repo.get_by_id(&context.tenant_id, deal_id).await {
-                if deal.stage == "ClosedLost" {
-                    return RuleResult::failed(
-                        "CANNOT_LOG_ON_LOST_DEAL",
-                        format!("Cannot log new activity on deal '{deal_id}' because it is marked as 'ClosedLost'."),
-                    );
-                }
-            }
+        if let Some(ref deal_id) = context.deal_id
+            && let Some(deal) = self.deal_repo.get_by_id(&context.tenant_id, deal_id).await
+            && deal.stage == "ClosedLost"
+        {
+            return RuleResult::failed(
+                "CANNOT_LOG_ON_LOST_DEAL",
+                format!("Cannot log new activity on deal '{deal_id}' because it is marked as 'ClosedLost'."),
+            );
         }
         RuleResult::success()
     }

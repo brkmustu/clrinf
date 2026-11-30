@@ -976,17 +976,16 @@ pub fn detect_project(dir: &Path) -> Option<ProjectDetection> {
     if let Ok(entries) = std::fs::read_dir(dir) {
         for entry in entries.flatten() {
             let p = entry.path();
-            if p.is_file() {
-                if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
-                    if ext.eq_ignore_ascii_case("csproj") || ext.eq_ignore_ascii_case("sln") {
-                        let name = p.file_stem().and_then(|s| s.to_str()).map(|s| s.to_string());
-                        return Some(ProjectDetection {
-                            lang: Lang::CSharp,
-                            name,
-                            source_file: p.file_name().unwrap().to_string_lossy().to_string(),
-                        });
-                    }
-                }
+            if p.is_file()
+                && let Some(ext) = p.extension().and_then(|e| e.to_str())
+                && (ext.eq_ignore_ascii_case("csproj") || ext.eq_ignore_ascii_case("sln"))
+            {
+                let name = p.file_stem().and_then(|s| s.to_str()).map(|s| s.to_string());
+                return Some(ProjectDetection {
+                    lang: Lang::CSharp,
+                    name,
+                    source_file: p.file_name().unwrap().to_string_lossy().to_string(),
+                });
             }
         }
     }

@@ -62,7 +62,7 @@ impl Generator {
             r#"[package]
 name = "{name}"
 version = "0.1.0"
-edition = "2021"
+edition = "2024"
 
 [dependencies]
 tokio = {{ version = "1.0", features = ["full"] }}
@@ -157,7 +157,7 @@ resolver = "2"
             r#"[package]
 name = "{name}-core"
 version = "0.1.0"
-edition = "2021"
+edition = "2024"
 
 [dependencies]
 serde = {{ version = "1.0", features = ["derive"] }}
@@ -209,7 +209,7 @@ pub trait ProductRepository: Send + Sync {
             r#"[package]
 name = "{name}-server"
 version = "0.1.0"
-edition = "2021"
+edition = "2024"
 
 [dependencies]
 {name}-core = {{ path = "../{name}-core" }}
@@ -275,7 +275,7 @@ resolver = "2"
             r#"[package]
 name = "{name}-domain"
 version = "0.1.0"
-edition = "2021"
+edition = "2024"
 
 [dependencies]
 # Strictly pure: no web, no database, no external framework dependencies!
@@ -322,7 +322,7 @@ impl Product {
             r#"[package]
 name = "{name}-application"
 version = "0.1.0"
-edition = "2021"
+edition = "2024"
 
 [dependencies]
 {name}-domain = {{ path = "../{name}-domain" }}
@@ -358,7 +358,7 @@ pub trait ProductRepository: Send + Sync {{
             r#"[package]
 name = "{name}-infra"
 version = "0.1.0"
-edition = "2021"
+edition = "2024"
 
 [dependencies]
 {name}-domain = {{ path = "../{name}-domain" }}
@@ -401,7 +401,7 @@ impl ProductRepository for InMemoryProductRepository {{
             r#"[package]
 name = "{name}-api"
 version = "0.1.0"
-edition = "2021"
+edition = "2024"
 
 [dependencies]
 {name}-domain = {{ path = "../{name}-domain" }}
@@ -467,15 +467,15 @@ async fn main() {{
             // Check crates/<name>-application/src/rules or crates/<name>-core/src/rules
             let crates_dir = project_path.join("crates");
             let mut found = project_path.join("src");
-            if crates_dir.exists() {
-                if let Ok(entries) = fs::read_dir(crates_dir) {
-                    for entry in entries.flatten() {
-                        let path = entry.path();
-                        let dir_name = path.file_name().unwrap_or_default().to_string_lossy();
-                        if dir_name.ends_with("-application") || dir_name.ends_with("-core") {
-                            found = path.join("src").join("rules");
-                            break;
-                        }
+            if crates_dir.exists()
+                && let Ok(entries) = fs::read_dir(crates_dir)
+            {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    let dir_name = path.file_name().unwrap_or_default().to_string_lossy();
+                    if dir_name.ends_with("-application") || dir_name.ends_with("-core") {
+                        found = path.join("src").join("rules");
+                        break;
                     }
                 }
             }

@@ -244,14 +244,14 @@ impl Rules {
                     "{RULES_FILE}: each [[parsql]] entry must specify a unique `name` when multiple databases are configured"
                 );
             }
-            if let Some(mode) = &parsql.schema_check {
-                if !matches!(mode.as_str(), "off" | "snapshot" | "live") {
-                    bail!(
-                        "{}: [parsql].schema_check '{}' must be one of \"off\", \"snapshot\", or \"live\"",
-                        RULES_FILE,
-                        mode
-                    );
-                }
+            if let Some(mode) = &parsql.schema_check
+                && !matches!(mode.as_str(), "off" | "snapshot" | "live")
+            {
+                bail!(
+                    "{}: [parsql].schema_check '{}' must be one of \"off\", \"snapshot\", or \"live\"",
+                    RULES_FILE,
+                    mode
+                );
             }
         }
         Ok(Some(Self {
@@ -369,10 +369,10 @@ pub fn check_forbid(rules: &Rules, only: Option<&[PathBuf]>) -> Result<Vec<RuleI
         for prefix in &rule.paths {
             let dir = rules.root.join(prefix);
             for file in collect_sources(&dir)? {
-                if let Some(only) = only {
-                    if !only.iter().any(|o| same_file(o, &file.path)) {
-                        continue;
-                    }
+                if let Some(only) = only
+                    && !only.iter().any(|o| same_file(o, &file.path))
+                {
+                    continue;
                 }
                 check_file(rule, &rules.root, &file, &mut issues);
             }
@@ -418,10 +418,10 @@ pub fn check_boundaries(rules: &Rules, only: Option<&[PathBuf]>) -> Result<Vec<R
                 if file.generated {
                     continue;
                 }
-                if let Some(only) = only {
-                    if !only.iter().any(|o| same_file(o, &file.path)) {
-                        continue;
-                    }
+                if let Some(only) = only
+                    && !only.iter().any(|o| same_file(o, &file.path))
+                {
+                    continue;
                 }
                 if !rule.extensions.is_empty() {
                     let ext = file.path.extension().and_then(|e| e.to_str()).unwrap_or("");

@@ -201,35 +201,34 @@ struct ErrorOverrides {
 #[cfg(feature = "http")]
 impl ErrorOverrides {
     fn apply(self, err: ParsqlError) -> AppError {
-        if matches!(err, ParsqlError::NotFound) {
-            if let Some((code, msg)) = self.not_found {
-                return AppError::not_found_code(code, msg);
-            }
+        if matches!(err, ParsqlError::NotFound)
+            && let Some((code, msg)) = self.not_found
+        {
+            return AppError::not_found_code(code, msg);
         }
-        if is_unique_error(&err) {
-            if let Some((code, msg)) = self.conflict {
-                tracing::warn!(error = %err, code = %code, "parsql conflict");
-                return AppError::conflict_code(code, msg);
-            }
+        if is_unique_error(&err)
+            && let Some((code, msg)) = self.conflict
+        {
+            tracing::warn!(error = %err, code = %code, "parsql conflict");
+            return AppError::conflict_code(code, msg);
         }
-        if is_validation_error(&err) {
-            if let Some((code, msg)) = self.validation {
-                tracing::debug!(error = %err, code = %code, "parsql validation failure");
-                return AppError::bad_request_code(code, msg);
-            }
+        if is_validation_error(&err)
+            && let Some((code, msg)) = self.validation
+        {
+            tracing::debug!(error = %err, code = %code, "parsql validation failure");
+            return AppError::bad_request_code(code, msg);
         }
-        if matches!(
+        if (matches!(
             err,
             ParsqlError::ConnectionPool(_)
                 | ParsqlError::Transaction(_)
                 | ParsqlError::Database(_)
                 | ParsqlError::Other(_)
-        ) || is_unavailable_error(&err)
+        ) || is_unavailable_error(&err))
+            && let Some((code, msg)) = self.unavailable
         {
-            if let Some((code, msg)) = self.unavailable {
-                tracing::error!(error = %err, code = %code, "parsql database unavailable");
-                return AppError::unavailable_code(code, msg);
-            }
+            tracing::error!(error = %err, code = %code, "parsql database unavailable");
+            return AppError::unavailable_code(code, msg);
         }
         parsql_to_app_error(err)
     }

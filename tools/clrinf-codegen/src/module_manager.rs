@@ -577,13 +577,12 @@ impl ModuleManager {
                 if let Ok(entries) = fs::read_dir(&dir) {
                     for entry in entries.flatten() {
                         let path = entry.path();
-                        if path.is_file() {
-                            if let Ok(content) = fs::read_to_string(&path) {
-                                if content.contains("@clrinf:generated") {
-                                    let _ = fs::remove_file(&path);
-                                    removed.push(path);
-                                }
-                            }
+                        if path.is_file()
+                            && let Ok(content) = fs::read_to_string(&path)
+                            && content.contains("@clrinf:generated")
+                        {
+                            let _ = fs::remove_file(&path);
+                            removed.push(path);
                         }
                     }
                 }

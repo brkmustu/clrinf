@@ -22,15 +22,15 @@ impl AiRuleGenerator {
         } else {
             let crates_dir = project_path.join("crates");
             let mut found = project_path.join("src").join("rules");
-            if crates_dir.exists() {
-                if let Ok(entries) = fs::read_dir(crates_dir) {
-                    for entry in entries.flatten() {
-                        let path = entry.path();
-                        let dir_name = path.file_name().unwrap_or_default().to_string_lossy();
-                        if dir_name.ends_with("-application") || dir_name.ends_with("-core") {
-                            found = path.join("src").join("rules");
-                            break;
-                        }
+            if crates_dir.exists()
+                && let Ok(entries) = fs::read_dir(crates_dir)
+            {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    let dir_name = path.file_name().unwrap_or_default().to_string_lossy();
+                    if dir_name.ends_with("-application") || dir_name.ends_with("-core") {
+                        found = path.join("src").join("rules");
+                        break;
                     }
                 }
             }

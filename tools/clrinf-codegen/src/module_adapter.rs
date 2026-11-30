@@ -112,15 +112,15 @@ impl TargetProject {
         // Case B: target_path is a directory
         // 1. Check clrinf.toml first
         let clrinf_toml = path.join("clrinf.toml");
-        if clrinf_toml.is_file() {
-            if let Ok(manifest) = ProjectManifest::load(&clrinf_toml) {
-                return Ok(Self {
-                    lang: manifest.project.lang,
-                    project_root: path.clone(),
-                    project_name: manifest.project.name,
-                    target_file: Some(clrinf_toml),
-                });
-            }
+        if clrinf_toml.is_file()
+            && let Ok(manifest) = ProjectManifest::load(&clrinf_toml)
+        {
+            return Ok(Self {
+                lang: manifest.project.lang,
+                project_root: path.clone(),
+                project_name: manifest.project.name,
+                target_file: Some(clrinf_toml),
+            });
         }
 
         // 2. Check for .csproj in path or immediate subdirectories
@@ -2068,7 +2068,7 @@ mod tests {
             r#"[package]
 name = "order-worker"
 version = "0.1.0"
-edition = "2021"
+edition = "2024"
 "#,
         )
         .unwrap();

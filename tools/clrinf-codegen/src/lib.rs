@@ -830,8 +830,8 @@ fn run_cli() -> Result<()> {
                 "🔄 Generating event upcasters (schema evolution) for {} ...",
                 lang
             );
-            let gen = Generator::new(&templates_dir)?;
-            let count = gen.generate_upcasters(&schema_dir, &lang, &output)?;
+            let codegen = Generator::new(&templates_dir)?;
+            let count = codegen.generate_upcasters(&schema_dir, &lang, &output)?;
             println!(
                 "✅ Generated {} upcaster(s) at {}",
                 count,
@@ -936,7 +936,7 @@ fn run_cli() -> Result<()> {
                 println!("ℹ️  '{}' is already a {} of {}.", service, verb, event_type);
             }
             if !no_generate {
-                let gen = Generator::new(&templates_dir)?;
+                let codegen = Generator::new(&templates_dir)?;
                 let langs: Vec<&str> = if lang.eq_ignore_ascii_case("all") {
                     vec!["rust", "csharp", "typescript"]
                 } else {
@@ -944,7 +944,7 @@ fn run_cli() -> Result<()> {
                 };
                 for l in langs {
                     let lang_out = if lang.eq_ignore_ascii_case("all") { output.join(l) } else { output.clone() };
-                    let count = gen.generate_pubsub(&schema_dir, l, &lang_out)?;
+                    let count = codegen.generate_pubsub(&schema_dir, l, &lang_out)?;
                     println!("📡 Generated {} pub/sub files for {} in {}", count, l, lang_out.display());
                 }
             }
@@ -966,7 +966,7 @@ fn run_cli() -> Result<()> {
             lang,
             output,
         } => {
-            let gen = Generator::new(&templates_dir)?;
+            let codegen = Generator::new(&templates_dir)?;
             let langs: Vec<&str> = if lang.eq_ignore_ascii_case("all") {
                 vec!["rust", "csharp", "typescript"]
             } else {
@@ -981,7 +981,7 @@ fn run_cli() -> Result<()> {
                     output.clone()
                 };
                 println!("📡 Generating CloudEvent publisher & subscriber shells for \x1b[1;33m{}\x1b[0m to {} ...", l, lang_out.display());
-                let count = gen.generate_pubsub(&schema_dir, l, &lang_out)?;
+                let count = codegen.generate_pubsub(&schema_dir, l, &lang_out)?;
                 println!("✅ Generated {} pub/sub files for {}.", count, l);
                 total += count;
             }
@@ -1113,7 +1113,7 @@ fn run_cli() -> Result<()> {
             lang,
             output,
         } => {
-            let gen = Generator::new(&templates_dir)?;
+            let codegen = Generator::new(&templates_dir)?;
 
             if let Some(target_lang) = lang {
                 println!(
@@ -1122,7 +1122,7 @@ fn run_cli() -> Result<()> {
                     schema_dir.display(),
                     output.display()
                 );
-                let count = gen.generate(&schema_dir, &target_lang, &output)?;
+                let count = codegen.generate(&schema_dir, &target_lang, &output)?;
                 println!("✅ Generated {} files for {}.", count, target_lang);
             } else {
                 for target_lang in &["rust", "csharp", "typescript", "elixir"] {
@@ -1132,7 +1132,7 @@ fn run_cli() -> Result<()> {
                         target_lang,
                         lang_out.display()
                     );
-                    let count = gen.generate(&schema_dir, target_lang, &lang_out)?;
+                    let count = codegen.generate(&schema_dir, target_lang, &lang_out)?;
                     println!("✅ Generated {} files for {}.", count, target_lang);
                 }
             }
@@ -1145,8 +1145,8 @@ fn run_cli() -> Result<()> {
         } => {
             eprintln!("Legacy adapter sketches only: not a runnable service. Review adapter dependencies, policies and business behavior; generated handlers deliberately fail until implemented. Use template new for a runnable minimal starter.");
             println!("⚡ Generating full-slice CQRS architecture (Stack: \x1b[1;33m{}\x1b[0m) from '{}' ...", lang, schema.display());
-            let gen = Generator::new(&templates_dir)?;
-            let count = gen.generate_slice(&schema, &lang, &output)?;
+            let codegen = Generator::new(&templates_dir)?;
+            let count = codegen.generate_slice(&schema, &lang, &output)?;
             println!("Generated {} review-required adapter sketch files.", count);
             println!("📂 Output directory: {}\n", output.display());
         }
@@ -1379,8 +1379,8 @@ fn run_cli() -> Result<()> {
                 app_name,
                 path.display()
             );
-            let gen = generator::Generator::new(&templates_dir)?;
-            let created = gen.scaffold_otp(&module, &app_name, &path)?;
+            let codegen = generator::Generator::new(&templates_dir)?;
+            let created = codegen.scaffold_otp(&module, &app_name, &path)?;
             println!("✅ Generated {} OTP file(s):", created.len());
             for f in created {
                 println!("   • {}", f.display());

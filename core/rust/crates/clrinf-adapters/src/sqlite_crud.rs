@@ -214,13 +214,13 @@ impl<T: CrudEntity> CrudStore<T> for SqliteCrudStore<T> {
             };
             let existing: T = serde_json::from_str(&existing_raw)
                 .map_err(|e| CrudError::Storage(format!("Failed to decode entity: {e}")))?;
-            if let Some(curr_version) = existing.version() {
-                if next_version <= curr_version {
-                    return Err(CrudError::Conflict(format!(
-                        "stale version for entity '{}': expected > {curr_version}, got {next_version}",
-                        entity.id()
-                    )));
-                }
+            if let Some(curr_version) = existing.version()
+                && next_version <= curr_version
+            {
+                return Err(CrudError::Conflict(format!(
+                    "stale version for entity '{}': expected > {curr_version}, got {next_version}",
+                    entity.id()
+                )));
             }
         }
         let sql = format!(

@@ -122,19 +122,19 @@ fn extract_clrinf_crud_meta(attrs: &[syn::Attribute], entity: &str) -> (String, 
         }
         let _ = attr.parse_nested_meta(|meta| {
             if meta.path.is_ident("route") {
-                if let Ok(val) = meta.value() {
-                    if let Ok(s) = val.parse::<syn::LitStr>() {
-                        route = Some(s.value());
-                    }
+                if let Ok(val) = meta.value()
+                    && let Ok(s) = val.parse::<syn::LitStr>()
+                {
+                    route = Some(s.value());
                 }
             } else if meta.path.is_ident("skip") {
                 let _ = meta.parse_nested_meta(|nested| {
-                    if let Some(ident) = nested.path.get_ident() {
-                        if let Some((pascal, _)) = canonical_op(&ident.to_string()) {
-                            let s = pascal.to_string();
-                            if !skipped.contains(&s) {
-                                skipped.push(s);
-                            }
+                    if let Some(ident) = nested.path.get_ident()
+                        && let Some((pascal, _)) = canonical_op(&ident.to_string())
+                    {
+                        let s = pascal.to_string();
+                        if !skipped.contains(&s) {
+                            skipped.push(s);
                         }
                     }
                     Ok(())
