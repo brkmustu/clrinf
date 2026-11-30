@@ -1,8 +1,8 @@
 pub mod domain;
 pub mod rules;
 
-use axum::{middleware, Router};
-use clrinf_adapters::{context_middleware, crud_router, InMemoryCrudStore};
+use axum::{Router, middleware};
+use clrinf_adapters::{InMemoryCrudStore, context_middleware, crud_router};
 use clrinf_core::crud::CrudRuleRunner;
 use domain::{Brand, Category};
 use rules::ActiveProductsCheck;
@@ -25,12 +25,12 @@ pub fn build_app() -> Router {
 mod tests {
     use super::*;
     use axum::{
-        body::{to_bytes, Body},
+        body::{Body, to_bytes},
         http::{Request, StatusCode},
     };
     use clrinf_macros::ClrinfCrud;
     use serde::{Deserialize, Serialize};
-    use serde_json::{json, Value};
+    use serde_json::{Value, json};
     use tower::ServiceExt;
 
     #[derive(Debug, Clone, Serialize, Deserialize, ClrinfCrud)]
@@ -125,10 +125,12 @@ mod tests {
         let err_body: Value =
             serde_json::from_slice(&to_bytes(res_del_blocked.into_body(), 16384).await.unwrap())
                 .unwrap();
-        assert!(err_body["message"]
-            .as_str()
-            .unwrap()
-            .contains("CATEGORY_PROTECTED"));
+        assert!(
+            err_body["message"]
+                .as_str()
+                .unwrap()
+                .contains("CATEGORY_PROTECTED")
+        );
 
         // 5. Create and list Brand
         let res_brand = app

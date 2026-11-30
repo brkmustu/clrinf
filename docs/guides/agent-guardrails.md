@@ -74,6 +74,7 @@ clrinf lsp                            # start pure-Rust LSP stdio server for VS 
 - `[[forbid]]` dependency rules (`RULE_FORBIDDEN_DEPENDENCY`).
 - `[[boundaries]]` module isolation rules (`RULE_MODULE_BOUNDARY_VIOLATION`).
 - Generated-file edit protection on `--changed` / hooks (`RULE_GENERATED_FILE_MODIFIED`, controlled by `[generated] protect = true`).
+- Optional `[parsql]` / multi-DB `[[parsql]]` verification gates: migration linting (`--strict`, `--dir`, `--since`), migration validation, schema snapshot checks, and offline migration-to-snapshot drift detection (`PARSQL_*`).
 
 ### Brownfield Event Annotations (Without Codegen Naming)
 Existing repositories that do not use generated symbol names (`publishOrderPlaced`, `OrderPlacedHandler`) can declare event usage with a one-line comment in any language:
@@ -89,7 +90,7 @@ Both `clrinf topology drift` / `clrinf verify` and `clrinf topology impact` read
 
 ### GitHub Code Scanning (SARIF 2.1.0)
 ```yaml
-- uses: brkmustu/clrinf@v0.1.1
+- uses: brkmustu/clrinf@v0.2.0
   with:
     sarif-file: clrinf.sarif
 - uses: github/codeql-action/upload-sarif@v3

@@ -1,18 +1,18 @@
 use axum::{
+    Router,
     extract::{Extension, Json},
     http::StatusCode,
     middleware as axum_middleware,
     response::IntoResponse,
     routing::{get, post},
-    Router,
 };
-use clrinf_adapters::{context_middleware, AppError};
+use clrinf_adapters::{AppError, context_middleware};
 use clrinf_auth::{
     AllowRule, AuthPolicy, Claims, ConfiguredCredentials, CredentialAdapter, DeclarativePolicy,
     JwtConfig, JwtService,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tower_http::cors::CorsLayer;

@@ -1,7 +1,6 @@
-# clrinf-codegen
+# clrinf (`clrinf-codegen`)
 
-The root Rust CLI is the canonical contract generator and manifest-based template
-catalog. Existing language-specific CLIs remain available for their own use cases.
+The root Rust CLI is the canonical contract generator, architecture guardrails verifier (`clrinf verify` / `[parsql]` & `[[parsql]]`), and manifest-based template catalog. Installing via `cargo install --path tools/clrinf-codegen` provides both `clrinf` (default binary) and `clrinf-codegen`. Existing language-specific CLIs remain available for their own use cases.
 
 ```sh
 cargo install --path tools/clrinf-codegen

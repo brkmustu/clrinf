@@ -2,18 +2,18 @@ use crate::AppError;
 use axum::{
     extract::{FromRequestParts, Request, State},
     http::{
+        HeaderMap, HeaderValue,
         header::{CACHE_CONTROL, COOKIE, ORIGIN, PRAGMA, VARY},
         request::Parts,
-        HeaderMap, HeaderValue,
     },
     middleware::Next,
     response::{IntoResponse, Response},
 };
 use clrinf_core::{
+    RequestContext,
     auth::{
         AuthError, Claims, ClaimsContext, RevocationChecker, SessionValidator, TypedTokenService,
     },
-    RequestContext,
 };
 use std::collections::HashSet;
 use std::marker::PhantomData;
@@ -291,7 +291,10 @@ pub fn extract_query_param<'a>(query: &'a str, keys: &[&str]) -> Option<&'a str>
             if key.is_empty() {
                 continue;
             }
-            if let Some(val) = pair.strip_prefix(key).and_then(|rest| rest.strip_prefix('=')) {
+            if let Some(val) = pair
+                .strip_prefix(key)
+                .and_then(|rest| rest.strip_prefix('='))
+            {
                 return Some(val);
             }
         }
@@ -925,7 +928,7 @@ impl CidrAllowlist {
 
 #[cfg(feature = "hmac-auth")]
 mod hmac_auth_impl {
-    use super::{is_valid_sha256_hex, Arc, AuthError};
+    use super::{Arc, AuthError, is_valid_sha256_hex};
     use clrinf_core::{
         auth::AuthResult,
         clock::{Clock, SystemClock},
@@ -1190,9 +1193,9 @@ mod hmac_auth_impl {
 #[cfg(feature = "signed-token")]
 mod signed_token_impl {
     use super::hmac_auth_impl::{
-        hex_decode_32, hex_encode_lower, scrub_bytes, HmacSha256, SecretBytes,
+        HmacSha256, SecretBytes, hex_decode_32, hex_encode_lower, scrub_bytes,
     };
-    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
     use clrinf_core::auth::{AuthError, AuthResult};
     use hmac::{KeyInit, Mac};
     use sha2::{Digest, Sha256};
@@ -1276,9 +1279,11 @@ mod signed_token_impl {
             let (payload_b64, sig_b64) = token
                 .split_once('.')
                 .ok_or_else(|| AuthError::InvalidToken("Malformed signed token".into()))?;
-            let payload = URL_SAFE_NO_PAD.decode(payload_b64.as_bytes()).map_err(|_| {
-                AuthError::InvalidToken("Invalid signed token payload encoding".into())
-            })?;
+            let payload = URL_SAFE_NO_PAD
+                .decode(payload_b64.as_bytes())
+                .map_err(|_| {
+                    AuthError::InvalidToken("Invalid signed token payload encoding".into())
+                })?;
             let sig = URL_SAFE_NO_PAD.decode(sig_b64.as_bytes()).map_err(|_| {
                 AuthError::InvalidToken("Invalid signed token signature encoding".into())
             })?;
@@ -1311,6 +1316,6 @@ mod signed_token_impl {
 #[cfg(feature = "jwt-hs256-rust-crypto")]
 pub(crate) use hmac_auth_impl::SecretBytes;
 #[cfg(feature = "hmac-auth")]
-pub use hmac_auth_impl::{canonical_signing_string, HmacRequestAuth};
+pub use hmac_auth_impl::{HmacRequestAuth, canonical_signing_string};
 #[cfg(feature = "signed-token")]
 pub use signed_token_impl::SignedPayloadToken;

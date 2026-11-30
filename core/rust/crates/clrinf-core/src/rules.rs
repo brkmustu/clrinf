@@ -172,9 +172,9 @@ impl<TContext: Send + Sync> RulePipeline<TContext> {
         self,
         priority: i32,
         check: impl Fn(&TContext, &RequestContext) -> Result<(), BusinessRuleViolation>
-            + Send
-            + Sync
-            + 'static,
+        + Send
+        + Sync
+        + 'static,
     ) -> Self {
         struct SyncFnRule<F> {
             priority: i32,

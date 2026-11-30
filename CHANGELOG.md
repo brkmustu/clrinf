@@ -5,114 +5,39 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
-## [0.2.4] - 2026-11-29
-
-### Changed
-- **Layered `signed-token` Feature (`clrinf-adapters`):**
-  - Added the `signed-token` feature (`hmac-auth`, `dep:base64`) and layered `jwt-hs256-rust-crypto` on top of `signed-token` with zero new crate dependencies.
-
-### Added
-- **Multi-Tenant Subdomain Allowlist (`clrinf-adapters::security`):**
-  - Added `OriginAllowlist::allow_subdomains(bool)` and `OriginAllowlist::is_empty()` supporting scheme-locked subdomain matching while excluding `www.` fallback roots and rejecting path, userinfo, query, fragment, whitespace, and empty subdomain inputs.
-- **Zero-Panic `SignedPayloadToken` (`clrinf-adapters::security`):**
-  - Added `SignedPayloadToken` under `feature = "signed-token"` with volatile-scrubbed `SecretBytes` storage, `from_secret`, `from_derived_key` (HMAC-SHA256 domain separation), `sign_bytes`, `verify_bytes`, `sign_mac_hex`, and `verify_mac_hex`.
-- **Multi-Source Token Extraction Helpers (`clrinf-adapters::security`):**
-  - Added always-available `extract_header_token`, `extract_strict_bearer_token`, and `extract_query_param`.
-
-## [0.2.3] - 2026-11-29
-
-### Changed
-- **Modern RustCrypto Alignment (`clrinf-adapters`):**
-  - Updated optional RustCrypto dependencies to `ed25519-dalek 3.0`, `hmac 0.13`, `sha2 0.11`, and `getrandom 0.4` (`getrandom::fill` + `hmac::KeyInit`), resolving RustCrypto ecosystem splits (`digest 0.11` / `hmac 0.13` / `sha2 0.11`).
-  - Added the `hmac-auth` feature (`dep:hmac`, `dep:sha2`) and layered `jwt-hs256-rust-crypto` on top of `hmac-auth`.
-- **`parsql 0.6.6` Alignment (`clrinf-parsql`):**
-  - Updated `parsql-*` dependencies from `0.6.5` to `0.6.6`.
-
-### Added
-- **Brownfield Internal-Service Security Primitives (`clrinf-adapters::security`):**
-  - Always available: `normalize_ip`, `normalize_ip_str`, `CidrAllowlist` (supporting IPv4, IPv6, IPv4-mapped IPv6 `::ffff:a.b.c.d` canonicalization, `/0`, `/32`, `/128`, and safe ignoring of invalid rules), `EMPTY_SHA256_HEX`, `is_valid_sha256_hex`, and `constant_time_eq`.
-  - Under `feature = "hmac-auth"`: `canonical_signing_string` and `HmacRequestAuth` (with volatile-scrubbed secret storage, configurable clock skew & nonce length, `Clock` injection, `sign_hex`, `verify_hex_at`, and `verify_hex`).
-- **Configurable `IdempotencySchema` (`clrinf-parsql`):**
-  - Added `IdempotencySchema` (with `default_for`, `without_tenant_column`, `without_operation_column`, `without_updated_at_ms_column`, per-column builders, `validate`, and PostgreSQL/SQLite SQL builders) across `ParsqlPostgresIdempotencyStore`, `ParsqlScramDbIdempotencyStore`, and `ParsqlSqliteIdempotencyStore` (`with_schema`, `from_pool_with_schema`, `from_config_with_schema`, `from_url_with_schema`, `from_conn_with_schema`, `from_async_pool_with_schema`, `in_memory_with_schema`, and `schema()`).
-
-## [0.2.2] - 2026-11-29
-
-### Added
-- **Pure-Rust HS256 JWT & Optional Auth Middleware (`clrinf-adapters`):**
-  - Added `jwt-hs256-rust-crypto` feature (`hmac 0.12` + `sha2 0.10` + `base64`) and `PureHs256TokenService<C>` implementing `TypedTokenService<C>` with `kid`, `leeway_secs`, `issuer`, `audience`, and constant-time MAC verification.
-  - Added `optional_typed_auth_middleware`, `OptionalAuthenticated<C>`, and `OptionalVerifiedSession<C>` extractors for soft/optional authentication routes.
-- **Tracing-Only HTTP Context Mode (`clrinf-adapters`):**
-  - Added `ContextMode::TracingOnly { default_tenant: String }`, `ContextConfig::tracing_only(...)`, and `with_passthrough_all_errors(...)` so apps can propagate `RequestContext`, `x-request-id`, and `x-correlation-id` without breaking existing error envelopes or tenant rules.
-- **Configurable `OutboxSchema` & `parsql 0.6.5` Alignment (`clrinf-parsql`):**
-  - Added `OutboxSchema` (with optional `tenant_column` via `.without_tenant_column()` and per-column builders) across `ParsqlPostgresOutboxStore`, `ParsqlScramDbOutboxStore`, and `ParsqlSqliteOutboxStore`.
-  - Updated `parsql-*` dependencies to `0.6.5`.
-- **Multi-DB `[[parsql]]` Verification (`clrinf-codegen` / `clrinf` CLI):**
-  - `clrinf.rules.toml` now accepts both `[parsql]` and an array of named `[[parsql]]` blocks (`parsql[<name>]:*` verification scopes).
-
-## [0.2.1] - 2026-11-29
-
-### Added
-- **Unified `clrinf` CLI Binary (`tools/clrinf-codegen`):**
-  - Added explicit `[[bin]] name = "clrinf"` (`default-run = "clrinf"`) alongside backwards-compatible `clrinf-codegen`, so `cargo install --path tools/clrinf-codegen` installs `clrinf` directly onto `PATH`.
-- **`clrinf verify` `[parsql]` Alignment with `parsql 0.6.3`:**
-  - Passes `--dir <migrations_dir>` and optional `--since <version>` to `parsql migrate lint --strict`.
-  - Added opt-in `migrate_validate = true` under `[parsql]` in `clrinf.rules.toml` to execute `parsql migrate validate` (`--config`, `--dir`, `--profile`) as part of full `clrinf verify`.
-
-## [0.2.0] - 2026-11-29
+## [0.2.0] - 2026-11-30
 
 ### Changed (Breaking / Ecosystem Alignment)
-- **Axum `0.8` & `tower-http 0.6` Upgrade (`clrinf-adapters`, `clrinf-cli`, examples):**
-  - Upgraded `clrinf-adapters` and all workspace examples from `axum 0.7` to `axum 0.8` (`/{id}` route syntax and native `async fn from_request_parts`), eliminating duplicate `axum 0.7` + `axum 0.8` trees in Axum `0.8` services.
-- **Optional `http` Feature on `clrinf-parsql`:**
-  - `clrinf-adapters` is now behind `feature = "http"` (enabled by default); database-only workers/crates can depend on `clrinf-parsql = { version = "0.2.0", default-features = false, features = ["scramdb"] }` with **zero** Axum or HTTP dependencies.
-- **ScramDB Pure-CAS Stores (`clrinf-parsql/src/scramdb.rs`):**
-  - Replaced `FOR UPDATE SKIP LOCKED` and `FOR UPDATE` in `ParsqlScramDbOutboxStore`, `ParsqlScramDbIdempotencyStore`, and `ParsqlScramDbCrudStore` with lock-free compare-and-swap SQL (`UPDATE ... WHERE ... RETURNING`, `INSERT ... ON CONFLICT DO NOTHING`, payload CAS `UPDATE`).
+- **Rust Edition 2024 Upgrade:** Upgraded all workspace crates (`clrinf-core`, `clrinf-macros`, `clrinf-adapters`, `clrinf-parsql`, `clrinf-cli`, `clrinf-codegen`), templates, and examples to `edition = "2024"`.
+- **Axum `0.8` & `tower-http 0.6` Upgrade (`clrinf-adapters`, `clrinf-cli`, examples):** Upgraded from `axum 0.7` to `axum 0.8` (`/{id}` route syntax and native `async fn from_request_parts`), eliminating duplicate `axum 0.7` + `axum 0.8` trees in Axum `0.8` services.
+- **Structured `ReplayError::Database` & `TypedTokenService<C>` (`clrinf-core`, `clrinf-adapters`):** `ReplayError::Database` now carries `{ message, sqlstate, retryable }`; token services implement `TypedTokenService<C>` cleanly across custom and standard `Claims`.
+- **Modern RustCrypto & SQLite `0.37` Alignment (`clrinf-adapters`, `clrinf-parsql`):** Aligned optional RustCrypto crates on `ed25519-dalek 3.0`, `hmac 0.13`, `sha2 0.11`, `getrandom 0.4`, and `rusqlite 0.37` (matching `parsql 0.6.6`).
 
 ### Added
-- **Deterministic Time & Structured Replay Diagnostics (`clrinf-core` `0.2.0`):**
+- **`clrinf-core` (`0.2.0`):**
   - Added `Clock`, `SystemClock`, and `ManualClock` (`clrinf_core::clock`) for deterministic TTL/JWT expiration testing without sleeping.
-  - Added `SessionValidator<C>`, `AuthError::SessionRevoked`, `AuthError::Forbidden`, and structured `ReplayError::Database { message, sqlstate, retryable }`.
-- **Fail-Closed Session Extraction, Pure-Rust Ed25519 JWT, Limits & Runtime (`clrinf-adapters` `0.2.0`):**
-  - Added `VerifiedSession<C>` extractor + `TypedAuthConfig::with_session_validator` (fails closed unless stateful `SessionValidator<C>` or `RevocationChecker` verified the session).
-  - Added `jwt-ed25519-rust-crypto` feature exporting `PureEd25519TokenService<C>` powered by `ed25519-dalek` (zero `ring`/`jsonwebtoken` dependencies) with `Clock` support.
-  - Added `SessionCookieBuilder` (`HttpOnly`, `Secure`, `SameSite=Strict` by default), `apply_no_store_headers`, `with_no_store`, `no_store_middleware`, `ConcurrencyGuard`, `KeyedConnectionLimiter`, `ServiceBuilder`, and `graceful_shutdown_signal`.
-- **Lossless Replay Error Bridge & Query Observability (`clrinf-parsql` `0.2.0`):**
-  - Added `replay_to_parsql_error`, `replay_to_app_error`, `ReplayResultExt` (preserving SQLSTATE & retryability), `ReplayGuard::with_clock`, and `QueryObserver` / `observe_query` (`db.query` spans + slow-query warnings).
-- **Aligned `parsql` CLI Gate (`clrinf-codegen` / `clrinf verify` `0.2.0`):**
-  - Updated `[parsql]` in `clrinf.rules.toml` (`config`, `dialect`, `profile`, `migrations_dir`, `schema_drift_check`) to pass real `parsql 0.6+` CLI flags (`parsql migrate lint --strict --config ...` and `parsql schema check --from-migrations ...`).
-
-## [0.1.4] - 2026-11-29
-
-### Added
-- **Release & SemVer Tooling:**
-  - Added [scripts/publish-local-registry.py](file:///c:/Users/dsi/source/repos/clrinf/scripts/publish-local-registry.py) enforcing strict no-overwrite SemVer patch checks before publishing to the local Cargo registry (pass `--allow-overwrite` only for deliberate local overrides).
-- **HTTP, Origin Security & Ed25519 JWT Ergonomics (`clrinf-adapters` `0.1.4`):**
-  - Added `AppError::RateLimited`, `AppError::payload_too_large_code`, `AppError::too_many_requests_code` (`429` with `Retry-After` and `retryable: true`), and `AppError::internal_code`.
-  - Added `OriginAllowlist::validate_headers(&HeaderMap)` for pure unit testing and fail-closed `403 MULTIPLE_ORIGINS` rejection when multiple `Origin` headers are sent; added Axum extractor `Authenticated<C>`.
-  - Added opt-in `jwt-ed25519` feature exporting `Ed25519TokenService<C>` (`from_pem`, `from_public_pem`, `from_pkcs8_der`, `from_public_der`, `from_seed`, `generate_ephemeral`) implementing `TypedTokenService<C>` (compatible with both `auth_middleware` and `typed_auth_middleware`).
-- **Value-Based Error Builder & Configurable Replay Schema (`clrinf-parsql` `0.1.4`):**
-  - Added `ParsqlErrorExt::into_app_error_builder` and `ParsqlErrorBuilder` for direct value-level error mapping (`parsql_err.into_app_error_builder()...build()`).
-  - Added `ReplaySchema` and `ReplayTimeUnit::{Milliseconds, Seconds}` (`ReplaySchema::unscoped("jwt_revocations", "jti", "expires_at")`, `with_schema` / `from_*_with_schema` constructors on SQLite, PostgreSQL, and ScramDB `ReplayGuard`s).
-- **Unified `parsql` CI Gate (`clrinf-codegen` / `clrinf verify` `0.1.4`):**
-  - Added optional `[parsql]` section in `clrinf.rules.toml` (`migrate_lint_strict`, `migrations_dir`, `schema_check`, `schema_snapshots`, `cargo_manifest`, `run_cargo_check`) run automatically on full `clrinf verify`.
-
-## [0.1.3] - 2026-11-28
-
-### Added
-- **Rust HTTP, Security, Health & Error Ergonomics (`clrinf-adapters` / `clrinf-core` `0.1.3`):**
-  - Expanded `AppError` with `status()`, coded constructors (`unauthorized_code`, `forbidden_code`, `bad_request_code`, `not_found_code`, `conflict_code`, `unavailable_code`), `PayloadTooLarge` (`413`), `TooManyRequests` (`429` with `Retry-After` header), `Custom`, and `From<BusinessRuleViolation>` (`status_hint`-aware, defaulting to `422 Unprocessable Entity`), plus configurable `ErrorWireFormat` (`Canonical`, `ErrorField`, `ErrorFieldWithContext`, `Custom`), `PreserveErrorBody` (`preserve_error_body`), and `ContextConfig::passthrough_json_errors`
-  - Configurable `context_middleware_with` via `ContextConfig` and `ContextMode::{Strict, Permissive { default_tenant }}` and `RequestContext::with_tenant` for public/authenticated API boundaries
-  - Added `clrinf_adapters::security` with `OriginAllowlist` (normalized trailing `/`), `MissingOriginPolicy` (`Deny`, `AllowAll`, `AllowOnlyWithBearerAndNoCookie`), `origin_allowlist_middleware` (CSWSH protection), UTF-8-safe `extract_bearer_token` / `extract_bearer_or_cookie`, and `AuthConfig` / `TypedAuthConfig` (`ClaimsContext` + optional `RevocationChecker` returning `401 TOKEN_REVOKED`)
-  - Added `clrinf_core::replay::ReplayGuard` and `clrinf_core::health::{HealthProbe, HealthState, ProbeReport}` plus `clrinf_adapters::health::{health_router, health_router_at, HealthSummary}`
-  - Added closure-based `RulePipeline::check`, `check_with_status`, `check_result`, and `check_async` (plus `CrudRuleRunner::check_before_*`)
-  - Upgraded `clrinf-adapters --features sqlite` to `rusqlite 0.37` (matching `parsql-sqlite 0.6.0`), adding `SqliteOutboxStore` and `SqliteIdempotencyStore`
-  - Added `PostgresCrudStore`, `PostgresOutboxStore`, and `PostgresIdempotencyStore` under `clrinf-adapters --features postgres` (`FOR UPDATE SKIP LOCKED` + `append_in_tx` + `FOR UPDATE` optimistic concurrency)
-  - Added `#[crud_version]` in `clrinf-macros`, `CrudEntity::version` / `set_version`, `If-Match`/`ETag` optimistic locking, `CrudRouterBuilder`, and `AfterCommitHook` / `CrudHookRunner`
-- **Official `parsql` Companion (`clrinf-parsql` `0.1.3`):**
-  - Safe `parsql_to_app_error` (hides raw DB errors via `tracing::error!`), `parsql_to_app_error_detailed`, `ParsqlResultExt`, `ParsqlErrorMapper`, and `parsql_to_crud_error`
-  - `ParsqlSqlite{Outbox,Idempotency,Crud}Store` with both sync `Connection` and non-blocking `AsyncSqlitePool` (`from_async_pool`), plus `ParsqlPostgres{Outbox,Idempotency,Crud}Store` (`LIMIT ... FOR UPDATE SKIP LOCKED` + `append_in_tx`), and `ParsqlScramDb{Outbox,Idempotency,Crud}Store` (`scramdb` / `scramdb-tls` features with `scramdb://` & branching support)
-  - `Parsql{Sqlite,Postgres,ScramDb}ReplayGuard` + `ScopedRevocationChecker` (JWT revocation / nonce replay protection), `SqliteUnitOfWork` / `run_sqlite_uow` / `PgUnitOfWork`, and `AsyncSqliteProbe` / `PgPoolProbe` / `ScramDbProbe`
-  - Live persistence integration suites verified against **PostgreSQL 19.0** (`postgres:latest`, also tested on `postgres:16-alpine`), **PostgreSQL 18.6 / ScramDB 1.0.0** (`scramdb/scramdb:latest`), and bundled **SQLite** (`rusqlite 0.37`)
+  - Added `ReplayGuard`, `SessionValidator<C>`, `AuthError::{SessionRevoked, Forbidden}`, and `HealthProbe` / `HealthState` / `ProbeReport`.
+  - Added closure-based `RulePipeline::check`, `check_with_status`, `check_result`, and `check_async`, `CrudRuleRunner::check_before_*`, `CrudEntity::version` / `set_version`, and `AfterCommitHook` / `CrudHookRunner`.
+- **`clrinf-macros` (`0.2.0`):**
+  - Added `#[crud_version]` attribute for compile-time `If-Match` / `ETag` optimistic locking in `#[derive(ClrinfCrud)]`.
+- **`clrinf-adapters` (`0.2.0`):**
+  - **HTTP & Error Ergonomics:** Added `AppError::{PayloadTooLarge, TooManyRequests, RateLimited, Custom}`, `status()`, full coded constructors (`unauthorized_code`, `forbidden_code`, `bad_request_code`, `not_found_code`, `conflict_code`, `payload_too_large_code`, `too_many_requests_code`, `unavailable_code`, `internal_code`), `From<BusinessRuleViolation>` honoring `status_hint`, `ErrorWireFormat` (`Canonical`, `ErrorField`, `ErrorFieldWithContext`, `Custom`), `PreserveErrorBody`, and `ContextConfig` (`ContextMode::{Strict, Permissive, TracingOnly}`, `with_passthrough_json_errors`, `with_passthrough_all_errors`).
+  - **Origin, Network & Token Security (`clrinf_adapters::security`):** Added `OriginAllowlist` (trailing-slash normalization, scheme-locked `allow_subdomains(bool)` excluding `www.` fallback roots, `is_empty()`, `validate_headers(&HeaderMap)`, fail-closed `403 MULTIPLE_ORIGINS`), `MissingOriginPolicy` (`Deny`, `AllowAll`, `AllowOnlyWithBearerAndNoCookie`), `origin_allowlist_middleware` (CSWSH protection), UTF-8-safe `extract_bearer_token` / `extract_strict_bearer_token` / `extract_bearer_or_cookie` / `extract_header_token` / `extract_query_param`, `CidrAllowlist` (`normalize_ip`, `normalize_ip_str` with IPv4-mapped IPv6 canonicalization), `EMPTY_SHA256_HEX`, `is_valid_sha256_hex`, and `constant_time_eq`.
+  - **Authentication & Session Middlewares:** Added `AuthConfig` / `TypedAuthConfig` (`ClaimsContext`, `RevocationChecker`, `SessionValidator<C>`), `optional_typed_auth_middleware`, Axum extractors `Authenticated<C>`, `OptionalAuthenticated<C>`, `VerifiedSession<C>`, `OptionalVerifiedSession<C>`, `SessionCookieBuilder` (`HttpOnly`, `Secure`, `SameSite=Strict` by default), `apply_no_store_headers`, `with_no_store`, and `no_store_middleware`.
+  - **Layered Crypto Features:** Added `hmac-auth` (`HmacRequestAuth`, `canonical_signing_string`), `signed-token` (`SignedPayloadToken` with volatile-scrubbed `SecretBytes` & HMAC-SHA256 domain separation), `jwt-hs256-rust-crypto` (`PureHs256TokenService<C>`), `jwt-ed25519-rust-crypto` (`PureEd25519TokenService<C>`, zero `ring`), and `jwt-ed25519` (`Ed25519TokenService<C>`).
+  - **Runtime, Limits, Health & Persistence:** Added `ServiceBuilder`, `graceful_shutdown_signal`, `ConcurrencyGuard`, `KeyedConnectionLimiter`, `health_router` / `health_router_at` (`HealthSummary`), `CrudRouterBuilder` (`If-Match`/`ETag` + `AfterCommitHook`), `SqliteOutboxStore` & `SqliteIdempotencyStore` (`--features sqlite`), and `PostgresCrudStore`, `PostgresOutboxStore`, `PostgresIdempotencyStore` (`--features postgres`).
+- **`clrinf-parsql` (`0.2.0` — Official `parsql 0.6.6` Companion Crate):**
+  - Optional `http` feature (enabled by default; `default-features = false` compiles with zero `axum` / `clrinf-adapters` dependencies).
+  - Safe `parsql_to_app_error`, `parsql_to_app_error_detailed`, `ParsqlResultExt`, `ParsqlErrorExt` / `ParsqlErrorBuilder`, `ParsqlErrorMapper`, `parsql_to_crud_error`, lossless `replay_to_parsql_error` / `replay_to_app_error` / `ReplayResultExt`, and `QueryObserver` / `observe_query`.
+  - Configurable `OutboxSchema`, `IdempotencySchema`, and `ReplaySchema` / `ReplayTimeUnit::{Milliseconds, Seconds}` with `Clock` injection.
+  - `feature = "sqlite"`: sync `Connection` & non-blocking `AsyncSqlitePool` (`from_async_pool`) for `ParsqlSqlite{Outbox,Idempotency,Crud}Store`, `ParsqlSqliteReplayGuard`, `SqliteUnitOfWork` / `run_sqlite_uow`, and `AsyncSqliteProbe`.
+  - `feature = "postgres"`: `ParsqlPostgres{Outbox,Idempotency,Crud}Store`, `ParsqlPostgresReplayGuard`, `PgUnitOfWork`, and `PgPoolProbe`.
+  - `feature = "scramdb"` / `"scramdb-tls"`: lock-free pure-CAS `ParsqlScramDb{Outbox,Idempotency,Crud}Store`, `ParsqlScramDbReplayGuard`, `PgUnitOfWork`, `ScramDbProbe`, and `ScopedRevocationChecker`.
+  - Verified against **PostgreSQL 19.0** (`postgres:latest` & `postgres:16-alpine`), **PostgreSQL 18.6 / ScramDB 1.0.0** (`scramdb/scramdb:latest`), and bundled **SQLite** (`rusqlite 0.37`).
+- **Unified `clrinf` CLI Binary & Multi-DB `parsql` Verification (`clrinf-codegen` `0.2.0`):**
+  - Added explicit `[[bin]] name = "clrinf"` (`default-run = "clrinf"`) alongside `clrinf-codegen`.
+  - Added `[parsql]` and multi-DB `[[parsql]]` verification blocks in `clrinf.rules.toml` (`migrate_lint_strict`, `migrate_validate`, `since`, `config`, `dialect`, `profile`, `migrations_dir`, `schema_check`, `schema_snapshots`, `schema_drift_check`, `cargo_manifest`, `run_cargo_check`) integrated into full `clrinf verify`.
+  - Added [scripts/publish-local-registry.py](scripts/publish-local-registry.py) with strict SemVer no-overwrite protection.
 
 ## [0.1.1] - 2026-11-27
 

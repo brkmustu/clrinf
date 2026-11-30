@@ -1,5 +1,5 @@
 use clrinf_core::outbox::{OutboxDelivery, OutboxError, OutboxResult, OutboxStore};
-use rusqlite::{params, Connection, ErrorCode};
+use rusqlite::{Connection, ErrorCode, params};
 use serde_json::Value;
 use std::future::Future;
 use std::path::Path;

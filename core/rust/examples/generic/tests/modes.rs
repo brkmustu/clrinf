@@ -1,10 +1,10 @@
 use axum::{
-    body::{to_bytes, Body},
+    body::{Body, to_bytes},
     http::Request,
 };
-use clrinf_adapters::{propagate_context, MemoryWorkflowStore};
-use clrinf_core::{persistence::OutboxStore, RequestContext};
-use serde_json::{json, Value};
+use clrinf_adapters::{MemoryWorkflowStore, propagate_context};
+use clrinf_core::{RequestContext, persistence::OutboxStore};
+use serde_json::{Value, json};
 use std::sync::Arc;
 use tower::ServiceExt;
 

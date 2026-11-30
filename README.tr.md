@@ -36,9 +36,22 @@ irm https://raw.githubusercontent.com/brkmustu/clrinf/master/install.ps1 | iex
 
 **Projeye ekleme:**
 ```bash
+clrinf init --guardrails --ci      # Yapıyı algılar, clrinf.rules.toml, hook ve CI'ı kurar
+clrinf doctor --fix                # Kural, talimat, hook, şema ve verify denetimini yapar
+# Veya adım adım:
 clrinf agents sync                 # AGENTS.md / CLAUDE.md / GEMINI.md / Cursor kurallarını üret
 clrinf hook install --agent all    # Claude Code + Cursor + Antigravity + git pre-commit
-clrinf verify                      # Topoloji + kod<->sözleşme drift + import kuralları + outbox
+clrinf verify                      # Topoloji + drift + import/boundary + [parsql] kontrolleri
+clrinf verify --format sarif --output clrinf.sarif  # GitHub Code Scanning için SARIF 2.1.0
+clrinf lsp                         # IDE'ler için sıfır bağımlılıklı LSP 3.17 stdio sunucusu
+```
+
+**GitHub Actions:**
+```yaml
+- uses: brkmustu/clrinf@v0.2.0
+  with:
+    report-base-ref: origin/main
+    sarif-file: clrinf.sarif
 ```
 
 ---
@@ -46,18 +59,16 @@ clrinf verify                      # Topoloji + kod<->sözleşme drift + import 
 ## Temel Yetenekler
 
 ### 1. Deterministik AI Ajan Korumaları (`clrinf.rules.toml`)
-- **Dil-farkında `[[forbid]]` kuralları:** `scope = "imports"` ile yorum satırları veya string sabitleri yerine yalnızca gerçek `use` / `using` / `import` / `alias` deyimlerini denetler (C#, TypeScript, Rust, Elixir).
-- **Düzenleme sonrası anlık geri bildirim (`clrinf hook install`):** Ajan dosya düzenlediğinde yalnızca etkilenen kontroller çalışır; ihlal ajana geri bildirilir ve kendi kendini düzeltir.
+- **Dil-farkında `[[forbid]]` & `[[boundaries]]` kuralları:** `scope = "imports"` ile yorum satırları veya string sabitleri yerine yalnızca gerçek `use` / `using` / `import` / `alias` deyimlerini denetler (C#, TypeScript, Rust, Elixir). `[[boundaries]]` modüler monolith sınırlarını korur; `[generated] protect = true` üretilen dosyalara elle müdahaleyi engeller ve `[parsql]` / `[[parsql]]` migration/şema doğrulamalarını `clrinf verify` kapısına bağlar.
+- **Düzenleme sonrası anlık geri bildirim (`clrinf hook install`, `clrinf lsp`):** Ajan dosya düzenlediğinde yalnızca etkilenen kontroller çalışır; ihlal ajana geri bildirilir ve kendi kendini düzeltir.
 - **Boşluk doldurma planı (`clrinf plan`):** Mekanik şema/kayıt/kabuk işlerini yapar, ajana yalnızca doldurulacak sembolleri ve okunacak dar dosya dilimini verir.
-- **Dar MCP yüzeyi (`clrinf mcp --profile lean`):** Oturum başına sabit araç şeması maliyetini düşürür (`lean`: `clrinf_crud_map` ve `clrinf_crud_eject` dahil 10 araç, `events`: 14 araç, `full`: 27 araç).
+- **Dar MCP yüzeyi (`clrinf mcp --profile lean`):** Oturum başına sabit araç şeması maliyetini düşürür (`lean`: `clrinf_crud_map` ve `clrinf_crud_eject` dahil 10 araç, `events`: 15 araç, `full`: 28 araç).
 - **Ayrıntılar:** [Ajan Korumaları](docs/guides/agent-guardrails.md), [Benchmark Protokolü](docs/benchmarks/README.md).
 
-### 2. Sıfır Şablon Maliyetli Derleme Anı Native AOT CRUD (.NET 10)
+### 2. Sıfır Şablon Maliyetli Derleme Anı CRUD (.NET 10 Native AOT & Rust Proc-Macro)
 Diskte yalnızca entity ve yaşam döngüsü kuralları tutularak ajan bağlamındaki dosya karmaşasını azaltır:
-- Entity'lere `[GenerateCrudEndpoints]` eklenir (`ClrinfCS.Generators` derleme anında DTO'ları, operasyon başına handler ve Minimal API `RequestDelegate` endpoint'lerini, sıfır-yansımalı `Utf8JsonWriter`/`JsonDocument` serileştirmesini ve AOT uyumlu `ClrinfCS.OpenApi` bilgisini üretir; `PublishAot=true` altında **0 uyarı / 0 hata**).
-- Üretilen handler'lara dokunmadan iş kuralı eklenir: `clrinf rule new ActiveProductsCheck --lang csharp --entity Category --on before-delete` (`IBefore{Create|Update|Delete}Rule<T>` + `CrudRuleRunner`).
-- Tek operasyonu Smart Override ile inceleme/çıkarma: `clrinf crud-map --json` ve `clrinf eject Category --operation Update`.
-- Roslyn `ARCH001–ARCH005` denetimleri, `ClrinfCS.Adapters.EfCore` (`EfCrudStore`) ve `ClrinfCS.Adapters.Sqlite` ile desteklenir. Bkz. [`core/csharp/examples/AotCrud/`](core/csharp/examples/AotCrud/README.md).
+- **C# (.NET 10):** Entity'lere `[GenerateCrudEndpoints]` eklenir (`ClrinfCS.Generators` derleme anında DTO'ları, operasyon başına handler ve Minimal API `RequestDelegate` endpoint'lerini, sıfır-yansımalı `Utf8JsonWriter`/`JsonDocument` serileştirmesini ve AOT uyumlu `ClrinfCS.OpenApi` bilgisini üretir; `PublishAot=true` altında **0 uyarı / 0 hata**). İş kuralları `clrinf rule new ActiveProductsCheck --lang csharp --entity Category --on before-delete` (`IBefore{Create|Update|Delete}Rule<T>` + `CrudRuleRunner`) ile eklenir; `clrinf crud-map --json` / `clrinf eject Category --operation Update` ile incelenir veya çıkarılır.
+- **Rust (`core/rust`, Edition 2024):** `#[derive(ClrinfCrud)]` (`clrinf-macros`, `#[crud_version]` iyimser kilitleme dahil) + `clrinf_adapters::CrudRouterBuilder` / `crud_router` (Axum `0.8`) + `Before{Create|Update|Delete}Rule<T>` ve `AfterCommitHook<T>` kullanılır (`InMemoryCrudStore`, `--features sqlite,postgres` ile `SqliteCrudStore` / `PostgresCrudStore` veya resmi [`clrinf-parsql`](core/rust/crates/clrinf-parsql/README.md) SQLite/PostgreSQL/ScramDB adaptörleri). Bkz. [`core/csharp/examples/AotCrud/`](core/csharp/examples/AotCrud/README.md) ve [`core/rust/examples/aot-crud/`](core/rust/examples/aot-crud/README.md).
 
 ### 3. Çok Dilli Olay Sözleşmesi & Topoloji Yönetişimi (İsteğe Bağlı Ölçeklenme)
 - **Kod ↔ Sözleşme Drift Tespiti (`topology drift`):** Şemadaki `x-published-by` / `x-subscribed-by` beyanlarını gerçek kaynak kodu ile karşılaştırır ve doğrudan outbox yazımlarını (`DRIFT_RAW_OUTBOX_WRITE`) yakalar.
@@ -72,7 +83,7 @@ Yerleşik modülleri (CRM Deals, Contacts, Activities, CRM Suite, Authz/Cedar, C
 
 ### 5. İsteğe Bağlı Referans Çekirdekler & Dil Linter'ları
 `core/` dizini zorunlu runtime değildir; dağıtık sistem ve modüler monolith referansları sunar:
-- **Tier-1:** [`core/rust/`](core/rust/README.md) (Syn `RUST_ARCH001`), [`core/csharp/`](core/csharp/README.md) (.NET 10, Roslyn `ARCH001–ARCH005`, `ClrinfCS.Generators` AOT CRUD, `EfCrudStore` / SQLite), [`core/typescript/`](core/typescript/README.md) (Bun, TS AST `ARCH_TS_001`, Event Inspector).
+- **Tier-1:** [`core/rust/`](core/rust/README.md) (Edition 2024, Syn `RUST_ARCH001`, Axum `0.8`/CQRS, `clrinf-macros` CRUD, güvenlik/kimlik/health/limit katmanları, SQLite/PostgreSQL ve `clrinf-parsql` adaptörleri), [`core/csharp/`](core/csharp/README.md) (.NET 10, Roslyn `ARCH001–ARCH005`, `ClrinfCS.Generators` AOT CRUD, `EfCrudStore` / SQLite), [`core/typescript/`](core/typescript/README.md) (Bun, TS AST `ARCH_TS_001`, Event Inspector).
 - **Deneysel / Akış Köprüsü:** [`core/elixir/`](core/elixir/README.md) (OTP çekirdek, AST `ARCH_EX_001-004`, NATS canlı akış köprüsü).
 
 ---

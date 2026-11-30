@@ -1,8 +1,8 @@
 use clrinf_core::{
+    RequestContext,
     auth::Claims,
     authz::{AuthorizationService, AuthzDecision, OperationClaim},
     dispatcher::{DispatchError, PipelinedHandler, RequestHandler},
-    RequestContext,
 };
 use ecommerce_monolith::{
     catalog::{

@@ -1,9 +1,9 @@
 use clrinf_core::auth::{AuthError, AuthResult, Claims, TypedTokenService};
 use jsonwebtoken::{
-    decode, encode, errors::ErrorKind, Algorithm, DecodingKey, EncodingKey, Header, Validation,
+    Algorithm, DecodingKey, EncodingKey, Header, Validation, decode, encode, errors::ErrorKind,
 };
 use ring::signature::{Ed25519KeyPair, KeyPair};
-use serde::{de::DeserializeOwned, Serialize};
+use serde::{Serialize, de::DeserializeOwned};
 use std::future::Future;
 use std::marker::PhantomData;
 use std::pin::Pin;

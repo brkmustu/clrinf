@@ -1,17 +1,17 @@
 use axum::{
-    body::{to_bytes, Body},
+    Json, Router,
+    body::{Body, to_bytes},
     http::{Request, StatusCode},
     middleware,
     response::IntoResponse,
     routing::{get, post},
-    Json, Router,
 };
 use clrinf_adapters::{
-    context_middleware, context_middleware_with, propagate_context, AppError, ContextConfig,
-    ErrorWireFormat,
+    AppError, ContextConfig, ErrorWireFormat, context_middleware, context_middleware_with,
+    propagate_context,
 };
 use clrinf_core::{BusinessRuleViolation, ErrorEnvelope, RequestContext};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tower::ServiceExt;
 
 fn router() -> Router {
@@ -300,8 +300,8 @@ async fn concurrency_guard_keyed_limiter_and_service_builder_work() {
     use axum::Extension;
     use clrinf_adapters::{ConcurrencyGuard, KeyedConnectionLimiter, ServiceBuilder};
     use clrinf_core::{
-        health::{HealthProbe, HealthState, ProbeReport},
         RequestContext,
+        health::{HealthProbe, HealthState, ProbeReport},
     };
     use std::future::Future;
     use std::pin::Pin;

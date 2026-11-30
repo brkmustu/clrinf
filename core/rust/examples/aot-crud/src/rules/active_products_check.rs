@@ -1,6 +1,6 @@
 use crate::domain::Category;
 use async_trait::async_trait;
-use clrinf_core::{crud::BeforeDeleteRule, RequestContext, RuleResult};
+use clrinf_core::{RequestContext, RuleResult, crud::BeforeDeleteRule};
 
 pub struct ActiveProductsCheck;
 

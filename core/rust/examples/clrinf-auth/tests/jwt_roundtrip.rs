@@ -1,5 +1,5 @@
 use chrono::{Duration, Utc};
-use jsonwebtoken::{decode, encode, DecodingKey, EncodingKey, Header, Validation};
+use jsonwebtoken::{DecodingKey, EncodingKey, Header, Validation, decode, encode};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Serialize, Deserialize, PartialEq)]
@@ -47,8 +47,10 @@ fn test_jwt_issuance_and_verification() {
 
     assert_eq!(decoded.claims.sub, "user-acme");
     assert_eq!(decoded.claims.tenant_id, "tenant-acme");
-    assert!(decoded
-        .claims
-        .permissions
-        .contains(&"stok:reserve".to_string()));
+    assert!(
+        decoded
+            .claims
+            .permissions
+            .contains(&"stok:reserve".to_string())
+    );
 }

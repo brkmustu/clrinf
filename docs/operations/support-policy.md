@@ -2,7 +2,7 @@
 
 | Bileşen | Hedef | Politika |
 |---|---|---|
-| Rust | Stable toolchain, crate manifest gereksinimleri | Cargo.lock uygulamalar/araçlarda korunur |
+| Rust | Stable toolchain (Edition 2024), crate manifest gereksinimleri | Cargo.lock uygulamalar/araçlarda korunur |
 | C# | .NET 10 | Preview olarak adlandırılmaz; gerekçesiz .NET 8 multi-target eklenmez |
 | TypeScript | Bun + TypeScript strict | Bun lockfile korunur, CI frozen install yapar |
 | Elixir | Elixir 1.16+, CI 1.17 / OTP 27 | Tam OTP, mix.lock; Docker 1.17 hattı |

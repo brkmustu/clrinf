@@ -1,6 +1,6 @@
 use crate::{
-    rules::{BusinessRule, BusinessRuleViolation, RulePipeline},
     ErrorEnvelope, RequestContext, ValidationError,
+    rules::{BusinessRule, BusinessRuleViolation, RulePipeline},
 };
 use async_trait::async_trait;
 use std::fmt;

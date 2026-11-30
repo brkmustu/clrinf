@@ -1,9 +1,9 @@
 use crate::deals::InMemoryDealRepository;
 use async_trait::async_trait;
 use clrinf_core::{
+    RequestContext,
     dispatcher::{DispatchError, Request, RequestHandler},
     rules::{BusinessRule, RuleResult},
-    RequestContext,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -90,7 +90,9 @@ impl BusinessRule<LogActivityCommand> for CannotLogActivityOnLostDealRule {
         {
             return RuleResult::failed(
                 "CANNOT_LOG_ON_LOST_DEAL",
-                format!("Cannot log new activity on deal '{deal_id}' because it is marked as 'ClosedLost'."),
+                format!(
+                    "Cannot log new activity on deal '{deal_id}' because it is marked as 'ClosedLost'."
+                ),
             );
         }
         RuleResult::success()

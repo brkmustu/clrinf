@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 use clrinf_core::crud::{CrudEntity, CrudError, CrudQuery, CrudStore, PagedResult};
-use rusqlite::{params, Connection, ErrorCode, OptionalExtension};
+use rusqlite::{Connection, ErrorCode, OptionalExtension, params};
 use std::marker::PhantomData;
 use std::path::Path;
 use std::sync::Mutex;
@@ -296,11 +296,13 @@ mod tests {
         assert!(matches!(dup, CrudError::Conflict(_)));
 
         // Tenant isolation
-        assert!(store
-            .get_by_id("tenant-b", &"w-1".into())
-            .await
-            .unwrap()
-            .is_none());
+        assert!(
+            store
+                .get_by_id("tenant-b", &"w-1".into())
+                .await
+                .unwrap()
+                .is_none()
+        );
         assert_eq!(
             store
                 .get_by_id("tenant-a", &"w-1".into())

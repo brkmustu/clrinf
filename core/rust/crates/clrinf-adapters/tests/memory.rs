@@ -1,7 +1,7 @@
 use clrinf_adapters::MemoryWorkflowStore;
 use clrinf_core::{
-    persistence::{Claim, IdempotencyStore, Lease, OutboxStore, StoreError, WorkflowStore},
     EventEnvelope, RequestContext,
+    persistence::{Claim, IdempotencyStore, Lease, OutboxStore, StoreError, WorkflowStore},
 };
 use serde_json::json;
 use std::sync::{Arc, Barrier};
@@ -88,9 +88,11 @@ fn failed_commit_changes_neither_receipt_nor_outbox() {
     let store = MemoryWorkflowStore::default();
     let lease = claim(&store, "one", "key", 100);
     let valid = event("one");
-    assert!(store
-        .commit(&lease, 101, json!(true), vec![valid.clone(), event("two")])
-        .is_err());
+    assert!(
+        store
+            .commit(&lease, 101, json!(true), vec![valid.clone(), event("two")])
+            .is_err()
+    );
     assert!(store.pending("one", 100).unwrap().is_empty());
     assert_eq!(
         store.claim("one", "key", "payload", 101, 10).unwrap(),
@@ -150,9 +152,11 @@ fn invalid_lease_parameters_are_rejected_and_instances_are_not_durable() {
     let store = MemoryWorkflowStore::default();
     assert!(store.claim("tenant", "key", "", 0, 10).is_err());
     assert!(store.claim("tenant", "key", "payload", 0, 0).is_err());
-    assert!(store
-        .claim("tenant", "key", "payload", u64::MAX, 10)
-        .is_err());
+    assert!(
+        store
+            .claim("tenant", "key", "payload", u64::MAX, 10)
+            .is_err()
+    );
     claim(&store, "tenant", "key", 0);
     let independent = MemoryWorkflowStore::default();
     claim(&independent, "tenant", "key", 0);

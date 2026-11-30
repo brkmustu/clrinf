@@ -24,11 +24,11 @@ pub mod sqlite_idempotency;
 #[cfg(feature = "sqlite")]
 pub mod sqlite_outbox;
 
-pub use crud::{crud_router, CrudRouterBuilder, CrudState, InMemoryCrudStore};
-pub use health::{health_router, health_router_at, HealthSummary};
+pub use crud::{CrudRouterBuilder, CrudState, InMemoryCrudStore, crud_router};
+pub use health::{HealthSummary, health_router, health_router_at};
 pub use http::{
-    context_middleware, context_middleware_with, preserve_error_body, propagate_context, AppError,
-    ContextConfig, ContextMode, CustomErrorFormatter, ErrorWireFormat, PreserveErrorBody,
+    AppError, ContextConfig, ContextMode, CustomErrorFormatter, ErrorWireFormat, PreserveErrorBody,
+    context_middleware, context_middleware_with, preserve_error_body, propagate_context,
 };
 #[cfg(feature = "jwt-ed25519")]
 pub use jwt_ed25519::Ed25519TokenService;
@@ -46,20 +46,21 @@ pub use postgres_crud::PostgresCrudStore;
 pub use postgres_idempotency::PostgresIdempotencyStore;
 #[cfg(feature = "postgres")]
 pub use postgres_outbox::PostgresOutboxStore;
-pub use runtime::{graceful_shutdown_signal, ServiceBuilder};
-#[cfg(feature = "hmac-auth")]
-pub use security::{canonical_signing_string, HmacRequestAuth};
+pub use runtime::{ServiceBuilder, graceful_shutdown_signal};
 #[cfg(feature = "signed-token")]
 pub use security::SignedPayloadToken;
 pub use security::{
-    apply_no_store_headers, auth_middleware, constant_time_eq, extract_bearer_or_cookie,
-    extract_bearer_token, extract_cookie_token, extract_header_token, extract_query_param,
-    extract_strict_bearer_token, is_valid_sha256_hex, no_store_middleware, normalize_ip,
-    normalize_ip_str, optional_typed_auth_middleware, origin_allowlist_middleware,
-    typed_auth_middleware, with_no_store, AuthConfig, Authenticated, CidrAllowlist,
-    MissingOriginPolicy, OptionalAuthenticated, OptionalVerifiedSession, OriginAllowlist, SameSite,
-    SessionCookieBuilder, TypedAuthConfig, VerifiedSession, EMPTY_SHA256_HEX,
+    AuthConfig, Authenticated, CidrAllowlist, EMPTY_SHA256_HEX, MissingOriginPolicy,
+    OptionalAuthenticated, OptionalVerifiedSession, OriginAllowlist, SameSite,
+    SessionCookieBuilder, TypedAuthConfig, VerifiedSession, apply_no_store_headers,
+    auth_middleware, constant_time_eq, extract_bearer_or_cookie, extract_bearer_token,
+    extract_cookie_token, extract_header_token, extract_query_param, extract_strict_bearer_token,
+    is_valid_sha256_hex, no_store_middleware, normalize_ip, normalize_ip_str,
+    optional_typed_auth_middleware, origin_allowlist_middleware, typed_auth_middleware,
+    with_no_store,
 };
+#[cfg(feature = "hmac-auth")]
+pub use security::{HmacRequestAuth, canonical_signing_string};
 #[cfg(feature = "sqlite")]
 pub use sqlite_crud::SqliteCrudStore;
 #[cfg(feature = "sqlite")]

@@ -50,18 +50,26 @@ fn test_clean_cqrs_project_generation() {
     assert!(output.status.success());
     let proj_root = temp_dir.join("EnterpriseApp");
     assert!(proj_root.join("Cargo.toml").exists());
-    assert!(proj_root
-        .join("crates/EnterpriseApp-domain/src/lib.rs")
-        .exists());
-    assert!(proj_root
-        .join("crates/EnterpriseApp-application/src/lib.rs")
-        .exists());
-    assert!(proj_root
-        .join("crates/EnterpriseApp-infra/src/lib.rs")
-        .exists());
-    assert!(proj_root
-        .join("crates/EnterpriseApp-api/src/main.rs")
-        .exists());
+    assert!(
+        proj_root
+            .join("crates/EnterpriseApp-domain/src/lib.rs")
+            .exists()
+    );
+    assert!(
+        proj_root
+            .join("crates/EnterpriseApp-application/src/lib.rs")
+            .exists()
+    );
+    assert!(
+        proj_root
+            .join("crates/EnterpriseApp-infra/src/lib.rs")
+            .exists()
+    );
+    assert!(
+        proj_root
+            .join("crates/EnterpriseApp-api/src/main.rs")
+            .exists()
+    );
 
     // Test linter on this freshly generated clean CQRS project
     let lint_output = std::process::Command::new(env!("CARGO_BIN_EXE_clrinfrs"))
@@ -98,12 +106,16 @@ fn test_ai_rule_generation() {
         .expect("Failed to execute clrinfrs ai rule");
 
     assert!(output.status.success());
-    assert!(temp_dir
-        .join("src/rules/price_must_be_positive_rule.rs")
-        .exists());
-    assert!(temp_dir
-        .join("tests/price_must_be_positive_rule_test.rs")
-        .exists());
+    assert!(
+        temp_dir
+            .join("src/rules/price_must_be_positive_rule.rs")
+            .exists()
+    );
+    assert!(
+        temp_dir
+            .join("tests/price_must_be_positive_rule_test.rs")
+            .exists()
+    );
 
     let _ = fs::remove_dir_all(&temp_dir);
 }

@@ -1,7 +1,7 @@
 use clrinf_core::idempotency::{
     IdempotencyClaim, IdempotencyError, IdempotencyKey, IdempotencyResult, IdempotencyStore,
 };
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
 use std::future::Future;
 use std::path::Path;

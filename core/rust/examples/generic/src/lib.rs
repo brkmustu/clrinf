@@ -1,6 +1,6 @@
 use clrinf_core::{
-    persistence::{Claim, StoreError, WorkflowStore},
     EventEnvelope, RequestContext,
+    persistence::{Claim, StoreError, WorkflowStore},
 };
 use serde_json::{Map, Value};
 
@@ -37,13 +37,13 @@ pub fn record_message(
 pub mod http {
     use super::record_message;
     use axum::{
+        Json, Router,
         extract::{Extension, Path, State},
         middleware,
         routing::{get, post},
-        Json, Router,
     };
-    use clrinf_adapters::{context_middleware, AppError, MemoryWorkflowStore};
-    use clrinf_core::{persistence::StoreError, RequestContext};
+    use clrinf_adapters::{AppError, MemoryWorkflowStore, context_middleware};
+    use clrinf_core::{RequestContext, persistence::StoreError};
     use serde_json::{Map, Value};
     use std::{
         sync::Arc,

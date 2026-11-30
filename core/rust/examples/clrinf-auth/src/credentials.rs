@@ -1,4 +1,4 @@
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use argon2::{Argon2, PasswordHash, PasswordVerifier};
 use clrinf_adapters::AppError;
 use serde::Deserialize;

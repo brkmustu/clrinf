@@ -1,14 +1,14 @@
 use base64::{
-    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
     Engine,
+    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
 };
 use clrinf_core::{
     auth::{AuthError, AuthResult, Claims, TypedTokenService},
     clock::{Clock, SystemClock},
 };
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
-use serde::{de::DeserializeOwned, Serialize};
-use serde_json::{json, Value};
+use serde::{Serialize, de::DeserializeOwned};
+use serde_json::{Value, json};
 use std::future::Future;
 use std::marker::PhantomData;
 use std::pin::Pin;

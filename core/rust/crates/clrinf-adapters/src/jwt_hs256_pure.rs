@@ -1,12 +1,12 @@
 use crate::security::SecretBytes;
-use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use clrinf_core::{
     auth::{AuthError, AuthResult, Claims, TypedTokenService},
     clock::{Clock, SystemClock},
 };
 use hmac::{Hmac, KeyInit, Mac};
-use serde::{de::DeserializeOwned, Serialize};
-use serde_json::{json, Value};
+use serde::{Serialize, de::DeserializeOwned};
+use serde_json::{Value, json};
 use sha2::Sha256;
 use std::future::Future;
 use std::marker::PhantomData;

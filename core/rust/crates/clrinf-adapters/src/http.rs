@@ -1,12 +1,12 @@
 use axum::{
+    Json,
     extract::{Request, State},
-    http::{header::RETRY_AFTER, HeaderMap, HeaderValue, StatusCode},
+    http::{HeaderMap, HeaderValue, StatusCode, header::RETRY_AFTER},
     middleware::Next,
     response::{IntoResponse, Response},
-    Json,
 };
 use clrinf_core::{BusinessRuleViolation, ErrorEnvelope, RequestContext, ValidationError};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::fmt;
 use std::sync::Arc;
 use uuid::Uuid;
@@ -521,7 +521,7 @@ pub async fn context_middleware_with(
                 false,
                 None,
                 &config.error_format,
-            )
+            );
         }
     };
     req.extensions_mut().insert(context.clone());

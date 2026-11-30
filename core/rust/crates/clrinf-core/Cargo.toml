@@ -1,6 +1,6 @@
 [package]
 name = "clrinf-core"
-version = "0.2.4"
+version = "0.2.0"
 edition = "2024"
 license = "Apache-2.0"
 description = "Transport-independent contracts and persistence ports for distributed and modular clrinf applications"

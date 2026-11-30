@@ -3,16 +3,16 @@ mod motor;
 mod servis;
 
 use axum::{
+    Json, Router,
     extract::Extension,
     http::StatusCode,
     middleware as axum_middleware,
     response::IntoResponse,
     routing::{get, post},
-    Json, Router,
 };
 use clrinf_adapters::context_middleware;
 use serde_json::json;
-use servis::{hesapla_kampanya, listele_kampanyalar, KampanyaDeposu};
+use servis::{KampanyaDeposu, hesapla_kampanya, listele_kampanyalar};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tower_http::cors::CorsLayer;

@@ -1,19 +1,19 @@
 use axum::{
-    body::{to_bytes, Body},
+    Extension, Json, Router,
+    body::{Body, to_bytes},
     http::{Request, StatusCode},
     middleware,
     routing::{get, post},
-    Extension, Json, Router,
 };
 use clrinf_adapters::{
-    auth_middleware, context_middleware_with, origin_allowlist_middleware, AuthConfig,
-    ContextConfig, ErrorWireFormat, OriginAllowlist,
+    AuthConfig, ContextConfig, ErrorWireFormat, OriginAllowlist, auth_middleware,
+    context_middleware_with, origin_allowlist_middleware,
 };
 use clrinf_core::{
-    auth::{AuthError, AuthResult, Claims, TokenService},
     RequestContext,
+    auth::{AuthError, AuthResult, Claims, TokenService},
 };
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -180,7 +180,7 @@ async fn context_middleware_with_allow_missing_origin_passthrough() {
 async fn bearer_extraction_handles_multibyte_utf8_safely_and_cswsh_policy_works() {
     use axum::http::HeaderMap;
     use clrinf_adapters::{
-        extract_bearer_token, typed_auth_middleware, MissingOriginPolicy, TypedAuthConfig,
+        MissingOriginPolicy, TypedAuthConfig, extract_bearer_token, typed_auth_middleware,
     };
     use clrinf_core::auth::{ClaimsContext, RevocationChecker, TypedTokenService};
 
@@ -322,7 +322,7 @@ async fn bearer_extraction_handles_multibyte_utf8_safely_and_cswsh_policy_works(
 async fn validate_headers_rejects_multiple_origins_and_authenticated_extractor_works() {
     use axum::http::HeaderMap;
     use clrinf_adapters::{
-        typed_auth_middleware, Authenticated, MissingOriginPolicy, TypedAuthConfig,
+        Authenticated, MissingOriginPolicy, TypedAuthConfig, typed_auth_middleware,
     };
     use clrinf_core::auth::{AuthResult, ClaimsContext, TypedTokenService};
 
@@ -408,7 +408,7 @@ async fn validate_headers_rejects_multiple_origins_and_authenticated_extractor_w
 #[tokio::test]
 async fn ed25519_token_service_end_to_end_with_typed_auth_and_revocation() {
     use clrinf_adapters::{
-        typed_auth_middleware, Authenticated, Ed25519TokenService, TypedAuthConfig,
+        Authenticated, Ed25519TokenService, TypedAuthConfig, typed_auth_middleware,
     };
     use clrinf_core::auth::{AuthError, ClaimsContext, RevocationChecker};
     use serde::{Deserialize, Serialize};
@@ -547,8 +547,8 @@ async fn ed25519_token_service_end_to_end_with_typed_auth_and_revocation() {
 #[tokio::test]
 async fn verified_session_requires_validator_and_cookies_no_store_work() {
     use clrinf_adapters::{
-        no_store_middleware, typed_auth_middleware, SameSite, SessionCookieBuilder,
-        TypedAuthConfig, VerifiedSession,
+        SameSite, SessionCookieBuilder, TypedAuthConfig, VerifiedSession, no_store_middleware,
+        typed_auth_middleware,
     };
     use clrinf_core::auth::{
         AuthError, AuthResult, ClaimsContext, SessionValidator, TypedTokenService,
@@ -681,7 +681,7 @@ async fn verified_session_requires_validator_and_cookies_no_store_work() {
 #[tokio::test]
 async fn pure_ed25519_token_service_works_with_manual_clock_without_ring() {
     use clrinf_adapters::{
-        typed_auth_middleware, Authenticated, PureEd25519TokenService, TypedAuthConfig,
+        Authenticated, PureEd25519TokenService, TypedAuthConfig, typed_auth_middleware,
     };
     use clrinf_core::{
         auth::{AuthError, ClaimsContext},
@@ -779,11 +779,11 @@ async fn pure_ed25519_token_service_works_with_manual_clock_without_ring() {
 #[tokio::test]
 async fn pure_hs256_token_service_and_optional_extractors_work() {
     use clrinf_adapters::{
-        optional_typed_auth_middleware, OptionalAuthenticated, OptionalVerifiedSession,
-        PureHs256TokenService, TypedAuthConfig,
+        OptionalAuthenticated, OptionalVerifiedSession, PureHs256TokenService, TypedAuthConfig,
+        optional_typed_auth_middleware,
     };
-    use clrinf_core::auth::{AuthError, ClaimsContext, RevocationChecker};
     use clrinf_core::ManualClock;
+    use clrinf_core::auth::{AuthError, ClaimsContext, RevocationChecker};
     use serde::{Deserialize, Serialize};
 
     #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -899,7 +899,10 @@ async fn pure_hs256_token_service_and_optional_extractors_work() {
         .await
         .unwrap();
     assert_eq!(anon.status(), StatusCode::OK);
-    assert_eq!(to_bytes(anon.into_body(), 4096).await.unwrap(), &b"anon:none"[..]);
+    assert_eq!(
+        to_bytes(anon.into_body(), 4096).await.unwrap(),
+        &b"anon:none"[..]
+    );
 
     let revoked = app
         .clone()
@@ -938,14 +941,17 @@ async fn pure_hs256_token_service_and_optional_extractors_work() {
 #[test]
 fn cidr_allowlist_ip_normalization_and_constant_time_primitives_work() {
     use clrinf_adapters::security::{
-        constant_time_eq, is_valid_sha256_hex, normalize_ip, normalize_ip_str, CidrAllowlist,
-        EMPTY_SHA256_HEX,
+        CidrAllowlist, EMPTY_SHA256_HEX, constant_time_eq, is_valid_sha256_hex, normalize_ip,
+        normalize_ip_str,
     };
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
     // IPv4-mapped IPv6 canonicalization
     let mapped: IpAddr = "::ffff:10.10.0.2".parse().unwrap();
-    assert_eq!(normalize_ip(mapped), IpAddr::V4(Ipv4Addr::new(10, 10, 0, 2)));
+    assert_eq!(
+        normalize_ip(mapped),
+        IpAddr::V4(Ipv4Addr::new(10, 10, 0, 2))
+    );
     assert_eq!(normalize_ip_str(mapped), "10.10.0.2");
     let pure_v6: IpAddr = "2001:db8::1".parse().unwrap();
     assert_eq!(normalize_ip(pure_v6), pure_v6);
@@ -1019,7 +1025,10 @@ fn cidr_allowlist_ip_normalization_and_constant_time_primitives_work() {
     assert!(is_valid_sha256_hex(EMPTY_SHA256_HEX));
     assert!(is_valid_sha256_hex(&EMPTY_SHA256_HEX.to_ascii_uppercase()));
     assert!(!is_valid_sha256_hex("short"));
-    assert!(!is_valid_sha256_hex(&format!("{}z", &EMPTY_SHA256_HEX[..63])));
+    assert!(!is_valid_sha256_hex(&format!(
+        "{}z",
+        &EMPTY_SHA256_HEX[..63]
+    )));
 
     assert!(constant_time_eq(b"secret-mac", b"secret-mac"));
     assert!(!constant_time_eq(b"secret-mac", b"secret-mad"));
@@ -1029,9 +1038,7 @@ fn cidr_allowlist_ip_normalization_and_constant_time_primitives_work() {
 #[cfg(feature = "hmac-auth")]
 #[test]
 fn hmac_request_auth_canonical_signing_verification_and_edge_cases() {
-    use clrinf_adapters::security::{
-        canonical_signing_string, HmacRequestAuth, EMPTY_SHA256_HEX,
-    };
+    use clrinf_adapters::security::{EMPTY_SHA256_HEX, HmacRequestAuth, canonical_signing_string};
     use clrinf_core::{auth::AuthError, clock::ManualClock};
 
     assert!(HmacRequestAuth::new(b"").is_err());
@@ -1085,8 +1092,8 @@ fn hmac_request_auth_canonical_signing_verification_and_edge_cases() {
         .unwrap();
     assert_eq!(verified_sha, EMPTY_SHA256_HEX);
 
-    assert!(auth
-        .verify_hex_at(
+    assert!(
+        auth.verify_hex_at(
             "POST",
             "/internal/v1/orders?limit=10",
             "svc-billing",
@@ -1096,9 +1103,10 @@ fn hmac_request_auth_canonical_signing_verification_and_edge_cases() {
             &sig,
             1_700_000_159,
         )
-        .is_ok());
-    assert!(auth
-        .verify_hex_at(
+        .is_ok()
+    );
+    assert!(
+        auth.verify_hex_at(
             "POST",
             "/internal/v1/orders?limit=10",
             "svc-billing",
@@ -1108,7 +1116,8 @@ fn hmac_request_auth_canonical_signing_verification_and_edge_cases() {
             &sig,
             1_700_000_160,
         )
-        .is_ok());
+        .is_ok()
+    );
     assert!(matches!(
         auth.verify_hex_at(
             "POST",
@@ -1259,7 +1268,11 @@ fn origin_allowlist_subdomains_and_is_empty_work() {
 
     let empty = OriginAllowlist::from_csv(" ,  ");
     assert!(empty.is_empty());
-    assert!(!empty.allow_subdomains(true).is_allowed("https://korteks.space"));
+    assert!(
+        !empty
+            .allow_subdomains(true)
+            .is_allowed("https://korteks.space")
+    );
 
     // Default allow_subdomains == false preserves exact matching
     let exact_only = OriginAllowlist::from_csv("https://korteks.space");
@@ -1403,7 +1416,10 @@ fn signed_payload_token_roundtrip_domain_separation_and_tampering() {
         assert!(!debug_str.contains("short-key"));
         assert!(!debug_str.contains("exact-32-byte"));
 
-        for payload in [b"".as_slice(), b"{\"uid\":42,\"role\":\"admin\"}".as_slice()] {
+        for payload in [
+            b"".as_slice(),
+            b"{\"uid\":42,\"role\":\"admin\"}".as_slice(),
+        ] {
             let tok = signer.sign_bytes(payload);
             let decoded = signer.verify_bytes(&tok).unwrap();
             assert_eq!(decoded, payload);
@@ -1411,9 +1427,11 @@ fn signed_payload_token_roundtrip_domain_separation_and_tampering() {
             let hex_sig = signer.sign_mac_hex(payload);
             assert_eq!(hex_sig.len(), 64);
             assert!(signer.verify_mac_hex(payload, &hex_sig).is_ok());
-            assert!(signer
-                .verify_mac_hex(payload, &hex_sig.to_ascii_uppercase())
-                .is_ok());
+            assert!(
+                signer
+                    .verify_mac_hex(payload, &hex_sig.to_ascii_uppercase())
+                    .is_ok()
+            );
         }
     }
 

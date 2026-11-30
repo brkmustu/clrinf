@@ -1,6 +1,6 @@
 use crate::generator::{ArchStyle, Generator};
 use crate::lint::Linter;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::path::Path;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
@@ -47,7 +47,7 @@ impl McpServer {
                 "result": {
                     "protocolVersion": "2024-11-05",
                     "capabilities": { "tools": {} },
-                    "serverInfo": { "name": "clrinfrs-mcp", "version": "0.1.0" }
+                    "serverInfo": { "name": "clrinfrs-mcp", "version": env!("CARGO_PKG_VERSION") }
                 }
             }),
 

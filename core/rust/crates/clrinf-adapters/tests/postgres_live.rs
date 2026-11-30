@@ -104,11 +104,12 @@ async fn live_postgres_crud_outbox_and_idempotency_roundtrip() {
     assert!(matches!(dup, Err(CrudError::Conflict(_))));
 
     // Tenant isolation
-    assert!(crud
-        .get_by_id("tenant-b", &"w-1".into())
-        .await
-        .unwrap()
-        .is_none());
+    assert!(
+        crud.get_by_id("tenant-b", &"w-1".into())
+            .await
+            .unwrap()
+            .is_none()
+    );
 
     crud.create(
         "tenant-a",
@@ -156,11 +157,12 @@ async fn live_postgres_crud_outbox_and_idempotency_roundtrip() {
     assert_eq!(crud.update("tenant-a", next).await.unwrap().version, 3);
 
     assert!(crud.delete("tenant-a", &"w-1".into()).await.unwrap());
-    assert!(crud
-        .get_by_id("tenant-a", &"w-1".into())
-        .await
-        .unwrap()
-        .is_none());
+    assert!(
+        crud.get_by_id("tenant-a", &"w-1".into())
+            .await
+            .unwrap()
+            .is_none()
+    );
 
     // 2. PostgresOutboxStore: append, duplicate, tx rollback/commit, SKIP LOCKED claim, retry, ack
     let outbox = PostgresOutboxStore::new(pool.clone(), "clrinf_live_outbox").unwrap();
@@ -200,9 +202,11 @@ async fn live_postgres_crud_outbox_and_idempotency_roundtrip() {
 
     let claimed = outbox.claim(10, 5_000).await.unwrap();
     assert_eq!(claimed.len(), 2);
-    assert!(claimed
-        .iter()
-        .all(|d| d.event["event_id"] != "evt-rollback"));
+    assert!(
+        claimed
+            .iter()
+            .all(|d| d.event["event_id"] != "evt-rollback")
+    );
 
     let first = &claimed[0];
     let first_eid = first.event["event_id"].as_str().unwrap();
@@ -211,14 +215,16 @@ async fn live_postgres_crud_outbox_and_idempotency_roundtrip() {
         .await
         .unwrap();
 
-    assert!(outbox
-        .acknowledge(
-            "tenant-a",
-            claimed[1].event["event_id"].as_str().unwrap(),
-            "wrong-token",
-        )
-        .await
-        .is_err());
+    assert!(
+        outbox
+            .acknowledge(
+                "tenant-a",
+                claimed[1].event["event_id"].as_str().unwrap(),
+                "wrong-token",
+            )
+            .await
+            .is_err()
+    );
 
     outbox
         .acknowledge(

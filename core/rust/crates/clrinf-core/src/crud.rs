@@ -1,6 +1,6 @@
 use crate::{BusinessRuleViolation, RequestContext, RuleResult};
 use async_trait::async_trait;
-use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::fmt::{Display, Formatter};
 use std::hash::Hash;
 use std::str::FromStr;

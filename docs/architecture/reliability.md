@@ -19,10 +19,7 @@ bu beklenen bir **at-least-once** durumudur. Alıcı kendi inbox/işlem sınır�
 tekrarı önlemelidir. Dış ödeme/e-posta/HTTP etkisi yerel SQLite işleminin parçası
 değildir; sağlayıcının idempotency desteği veya uzlaştırma gerekir.
 
-`core/csharp` içindeki SQLite adaptörü kalıcı yerel işlem referansıdır. Diğer dillerin
-bellek adaptörleri aynı kalıcılık iddiasını taşımaz. Kullanıcı uygulaması başka
-veritabanı kullandığında yalnızca outbox'ı ayrı SQLite dosyasına yazmak atomiklik
-sağlamaz; iş verisiyle aynı transaction'ı paylaşan adaptör gerekir.
+`core/csharp` içindeki SQLite adaptörü ve `core/rust` içindeki `clrinf-adapters` (SQLite/PostgreSQL) ile `clrinf-parsql` (SQLite/PostgreSQL/ScramDB) kalıcı yerel işlem referanslarıdır. Diğer bellek adaptörleri aynı kalıcılık iddiasını taşımaz. Kullanıcı uygulaması başka veritabanı kullandığında yalnızca outbox'ı ayrı SQLite dosyasına yazmak atomiklik sağlamaz; iş verisiyle aynı transaction'ı paylaşan adaptör gerekir.
 
 ## İzleme ve işlem kimlikleri
 

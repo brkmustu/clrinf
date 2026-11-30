@@ -322,10 +322,12 @@ mod tests {
         let pool = offline_pool();
         assert!(PostgresOutboxStore::new(pool.clone(), "bad-name").is_err());
         let store = PostgresOutboxStore::new(pool, "clrinf_outbox").unwrap();
-        assert!(store
-            .append(serde_json::json!({"event_id": "1"}))
-            .await
-            .is_err());
+        assert!(
+            store
+                .append(serde_json::json!({"event_id": "1"}))
+                .await
+                .is_err()
+        );
         assert!(store.claim(0, 5_000).await.unwrap().is_empty());
     }
 }
