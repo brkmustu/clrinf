@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::Path;
+use syn::spanned::Spanned;
 use syn::visit::Visit;
 use syn::{ItemUse, UseTree};
 use walkdir::WalkDir;
@@ -59,21 +60,23 @@ impl Linter {
         impl<'ast, 'a> Visit<'ast> for UseVisitor<'a> {
             fn visit_item_use(&mut self, node: &'ast ItemUse) {
                 if self.is_domain {
-                    let mut path_prefix = String::new();
-                    extract_use_prefix(&node.tree, &mut path_prefix);
+                    let mut imports = Vec::new();
+                    collect_use_paths(&node.tree, "", &mut imports);
 
                     let forbidden = ["axum", "sqlx", "actix", "reqwest", "tokio::net"];
-                    for f in forbidden {
-                        if path_prefix.starts_with(f) {
-                            self.violations.push(ArchViolation {
-                                rule_id: "RUST_ARCH001".into(),
-                                severity: "Error".into(),
-                                message: format!(
-                                    "Domain katmanı framework bağımlılığı içeremez: '{path_prefix}'"
-                                ),
-                                file_path: self.path_str.clone(),
-                                line_number: 1, // syn line spans can be resolved if proc_macro2 spans
-                            });
+                    for (path_prefix, line_number) in imports {
+                        for f in forbidden {
+                            if path_prefix.starts_with(f) {
+                                self.violations.push(ArchViolation {
+                                    rule_id: "RUST_ARCH001".into(),
+                                    severity: "Error".into(),
+                                    message: format!(
+                                        "Domain layer cannot contain framework dependency: '{path_prefix}'"
+                                    ),
+                                    file_path: self.path_str.clone(),
+                                    line_number,
+                                });
+                            }
                         }
                     }
                 }
@@ -90,32 +93,105 @@ impl Linter {
     }
 }
 
-fn extract_use_prefix(tree: &UseTree, out: &mut String) {
+fn collect_use_paths(tree: &UseTree, prefix: &str, out: &mut Vec<(String, usize)>) {
     match tree {
         UseTree::Path(p) => {
-            if !out.is_empty() {
-                out.push_str("::");
-            }
-            out.push_str(&p.ident.to_string());
-            extract_use_prefix(&p.tree, out);
+            let seg = p.ident.to_string();
+            let next_prefix = if prefix.is_empty() {
+                seg
+            } else {
+                format!("{prefix}::{seg}")
+            };
+            collect_use_paths(&p.tree, &next_prefix, out);
         }
         UseTree::Name(n) => {
-            if !out.is_empty() {
-                out.push_str("::");
-            }
-            out.push_str(&n.ident.to_string());
+            let seg = n.ident.to_string();
+            let full = if prefix.is_empty() {
+                seg
+            } else {
+                format!("{prefix}::{seg}")
+            };
+            out.push((full, n.span().start().line));
         }
         UseTree::Rename(r) => {
-            if !out.is_empty() {
-                out.push_str("::");
-            }
-            out.push_str(&r.ident.to_string());
+            let seg = r.ident.to_string();
+            let full = if prefix.is_empty() {
+                seg
+            } else {
+                format!("{prefix}::{seg}")
+            };
+            out.push((full, r.span().start().line));
         }
         UseTree::Group(g) => {
-            if let Some(first) = g.items.first() {
-                extract_use_prefix(first, out);
+            for item in &g.items {
+                collect_use_paths(item, prefix, out);
             }
         }
-        UseTree::Glob(_) => {}
+        UseTree::Glob(g) => {
+            let full = if prefix.is_empty() {
+                "*".to_string()
+            } else {
+                format!("{prefix}::*")
+            };
+            out.push((full, g.span().start().line));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lint_file_checks_all_group_imports_and_reports_real_line_numbers() {
+        let content = r#"use std::collections::HashMap;
+use tokio::{
+    sync::Mutex,
+    net::TcpListener,
+};
+use reqwest::Client;
+"#;
+        let mut violations = Vec::new();
+        Linter::lint_file(
+            Path::new("crates/orders-domain/src/lib.rs"),
+            content,
+            &mut violations,
+        );
+
+        assert_eq!(violations.len(), 2, "{violations:?}");
+        assert_eq!(violations[0].rule_id, "RUST_ARCH001");
+        assert_eq!(violations[0].line_number, 4);
+        assert!(violations[0].message.contains("tokio::net::TcpListener"));
+        assert!(
+            violations[0]
+                .message
+                .contains("Domain layer cannot contain framework dependency")
+        );
+
+        assert_eq!(violations[1].rule_id, "RUST_ARCH001");
+        assert_eq!(violations[1].line_number, 6);
+        assert!(violations[1].message.contains("reqwest::Client"));
+    }
+
+    #[test]
+    fn lint_file_ignores_non_domain_and_allows_safe_grouped_imports() {
+        let content = r#"use tokio::sync::Mutex;
+use std::{fmt, io};
+"#;
+        let mut domain_violations = Vec::new();
+        Linter::lint_file(
+            Path::new("services/orders/domain/model.rs"),
+            content,
+            &mut domain_violations,
+        );
+        assert!(domain_violations.is_empty());
+
+        let mut infra_violations = Vec::new();
+        Linter::lint_file(
+            Path::new("crates/orders-infra/src/lib.rs"),
+            "use axum::Router;\n",
+            &mut infra_violations,
+        );
+        assert!(infra_violations.is_empty());
     }
 }

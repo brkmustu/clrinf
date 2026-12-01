@@ -1,4 +1,4 @@
-use crate::error::parsql_to_crud_error;
+use crate::error::{parsql_to_crud_error, parsql_to_outbox_error, pg_pool_to_outbox_error, pg_to_outbox_error};
 use crate::idempotency_schema::{decode_claim_row, IdempotencySchema};
 use crate::outbox_schema::{OutboxSchema, SqlDialectStyle};
 use crate::postgres::{
@@ -50,7 +50,8 @@ impl ParsqlScramDbOutboxStore {
         config: &ScramDbConfig,
         schema: OutboxSchema,
     ) -> Result<Self, OutboxError> {
-        let pool = create_pool(config).map_err(|e| OutboxError::Other(e.to_string()))?;
+        schema.validate().map_err(OutboxError::Other)?;
+        let pool = create_pool(config).map_err(parsql_to_outbox_error)?;
         Self::from_pool_with_schema(pool, schema)
     }
 
@@ -118,13 +119,13 @@ impl OutboxStore for ParsqlScramDbOutboxStore {
                 .pool()
                 .get()
                 .await
-                .map_err(|e| OutboxError::Other(format!("ScramDB pool error: {e}")))?;
+                .map_err(pg_pool_to_outbox_error)?;
 
             let select_sql = schema.select_claim_candidates_sql(SqlDialectStyle::Postgres, false, false);
             let candidates = client
                 .query(&select_sql, &[&now, &limit_i64])
                 .await
-                .map_err(|e| OutboxError::Other(format!("ScramDB outbox scan failed: {e}")))?;
+                .map_err(pg_to_outbox_error)?;
 
             let claim_sql = schema.claim_update_sql(SqlDialectStyle::Postgres, true);
             let has_tenant = schema.tenant_column.is_some();
@@ -133,12 +134,8 @@ impl OutboxStore for ParsqlScramDbOutboxStore {
             for row in candidates {
                 let token = Uuid::new_v4().to_string();
                 let claimed = if has_tenant {
-                    let tenant_id: String = row.try_get(0).map_err(|e| {
-                        OutboxError::Other(format!("Failed to read outbox tenant_id: {e}"))
-                    })?;
-                    let event_id: String = row.try_get(1).map_err(|e| {
-                        OutboxError::Other(format!("Failed to read outbox event_id: {e}"))
-                    })?;
+                    let tenant_id: String = row.try_get(0).map_err(pg_to_outbox_error)?;
+                    let event_id: String = row.try_get(1).map_err(pg_to_outbox_error)?;
                     client
                         .query_opt(
                             &claim_sql,
@@ -146,20 +143,14 @@ impl OutboxStore for ParsqlScramDbOutboxStore {
                         )
                         .await
                 } else {
-                    let event_id: String = row.try_get(0).map_err(|e| {
-                        OutboxError::Other(format!("Failed to read outbox event_id: {e}"))
-                    })?;
+                    let event_id: String = row.try_get(0).map_err(pg_to_outbox_error)?;
                     client
                         .query_opt(&claim_sql, &[&token, &lease_until, &event_id, &now])
                         .await
                 }
-                .map_err(|e| {
-                    OutboxError::Other(format!("ScramDB outbox CAS claim failed: {e}"))
-                })?;
+                .map_err(pg_to_outbox_error)?;
                 if let Some(claimed_row) = claimed {
-                    let payload_json: String = claimed_row.try_get(0).map_err(|e| {
-                        OutboxError::Other(format!("Failed to read outbox payload: {e}"))
-                    })?;
+                    let payload_json: String = claimed_row.try_get(0).map_err(pg_to_outbox_error)?;
                     let event: Value = serde_json::from_str(&payload_json).map_err(|e| {
                         OutboxError::Other(format!("Failed to decode outbox event JSON: {e}"))
                     })?;
@@ -187,6 +178,16 @@ impl OutboxStore for ParsqlScramDbOutboxStore {
         delay_ms: u64,
     ) -> Pin<Box<dyn Future<Output = OutboxResult<()>> + Send + '_>> {
         self.inner.retry(tenant_id, event_id, token, delay_ms)
+    }
+
+    fn dead_letter(
+        &self,
+        tenant_id: &str,
+        event_id: &str,
+        token: &str,
+        reason: &str,
+    ) -> Pin<Box<dyn Future<Output = OutboxResult<()>> + Send + '_>> {
+        self.inner.dead_letter(tenant_id, event_id, token, reason)
     }
 }
 
@@ -539,6 +540,9 @@ mod tests {
         assert!(ParsqlScramDbCrudStore::<BranchItem>::from_url(url, "branch_items").is_ok());
 
         assert!(ParsqlScramDbCrudStore::<BranchItem>::from_url(url, "bad;table").is_err());
+        assert!(ParsqlScramDbOutboxStore::from_url(url, "bad;table").is_err());
+        assert!(ParsqlScramDbIdempotencyStore::from_url(url, "bad;table").is_err());
+        assert!(ParsqlScramDbOutboxStore::from_url(url, "public.clrinf_outbox").is_ok());
 
         let custom_idem = IdempotencySchema::default_for("brownfield_idem")
             .without_tenant_column()

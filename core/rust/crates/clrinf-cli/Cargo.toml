@@ -1,6 +1,6 @@
 [package]
 name = "clrinf-cli"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 license = "Apache-2.0"
 description = "Specialized Rust application scaffold, CQRS generator, Syn AST linter and MCP server"
@@ -14,7 +14,7 @@ clap = { version = "4.5", features = ["derive"] }
 colored = "2.1"
 syn = { version = "2.0", features = ["full", "visit"] }
 quote = "1.0"
-proc-macro2 = "1.0"
+proc-macro2 = { version = "1.0", features = ["span-locations"] }
 tokio = { version = "1.0", features = ["full"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"

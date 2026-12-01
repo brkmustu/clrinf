@@ -1,6 +1,11 @@
-use clrinf_core::RequestContext;
+#[cfg(any(feature = "postgres", feature = "sqlite"))]
+use clrinf_core::outbox::OutboxError;
+#[cfg(any(feature = "postgres", feature = "sqlite"))]
+use clrinf_core::{CloudEventContract, RequestContext};
+#[cfg(any(feature = "postgres", feature = "sqlite"))]
 use serde_json::{json, Value};
 
+#[cfg(any(feature = "postgres", feature = "sqlite"))]
 fn build_context_event(
     ctx: &RequestContext,
     event_id: &str,
@@ -17,18 +22,41 @@ fn build_context_event(
     })
 }
 
+#[cfg(any(feature = "postgres", feature = "sqlite"))]
+fn build_typed_event<E: CloudEventContract + serde::Serialize>(
+    ctx: &RequestContext,
+    event_id: &str,
+    event: &E,
+) -> Result<Value, OutboxError> {
+    let data = serde_json::to_value(event).map_err(|e| {
+        OutboxError::Other(format!(
+            "Failed to serialize contract event {}: {e}",
+            E::EVENT_TYPE
+        ))
+    })?;
+    Ok(json!({
+        "tenant_id": ctx.tenant_id,
+        "correlation_id": ctx.correlation_id,
+        "causation_id": ctx.causation_id,
+        "event_id": event_id,
+        "type": E::EVENT_TYPE,
+        "schema_version": E::SCHEMA_VERSION,
+        "data": data,
+    }))
+}
+
 #[cfg(feature = "postgres")]
 mod pg_uow {
     use super::*;
+    use crate::error::{parsql_to_outbox_error, pg_to_outbox_error};
     use crate::postgres::ParsqlPostgresOutboxStore;
-    use clrinf_core::outbox::OutboxError;
     use parsql_deadpool_postgres::{PoolClient, Transaction};
 
     /// RequestContext-aware transactional Unit of Work for PostgreSQL / ScramDB.
     ///
     /// Wraps an active `deadpool_postgres::Transaction` and automatically stamps
     /// `tenant_id`, `correlation_id`, and `causation_id` onto every outbox event written via
-    /// [`Self::publish_event`]. Dropping without [`Self::commit`] rolls back automatically.
+    /// [`Self::publish_event`] or [`Self::publish`]. Dropping without [`Self::commit`] rolls back automatically.
     pub struct PgUnitOfWork<'a> {
         tx: Transaction<'a>,
         ctx: RequestContext,
@@ -41,14 +69,14 @@ mod pg_uow {
             ctx: &RequestContext,
             outbox_table: impl Into<String>,
         ) -> Result<Self, OutboxError> {
-            let tx = client
-                .transaction()
-                .await
-                .map_err(|e| OutboxError::Other(format!("Failed to begin transaction: {e}")))?;
+            let outbox_table = outbox_table.into();
+            parsql_core::dialect::validate_identifier(&outbox_table)
+                .map_err(parsql_to_outbox_error)?;
+            let tx = client.transaction().await.map_err(pg_to_outbox_error)?;
             Ok(Self {
                 tx,
                 ctx: ctx.clone(),
-                outbox_table: outbox_table.into(),
+                outbox_table,
             })
         }
 
@@ -70,18 +98,23 @@ mod pg_uow {
             ParsqlPostgresOutboxStore::append_in_tx(&self.tx, &self.outbox_table, &event).await
         }
 
+        /// Publishes a typed [`CloudEventContract`] event inside the active transaction,
+        /// automatically stamping `EVENT_TYPE`, `SCHEMA_VERSION`, and [`RequestContext`].
+        pub async fn publish<E: CloudEventContract + serde::Serialize>(
+            &self,
+            event_id: &str,
+            event: &E,
+        ) -> Result<(), OutboxError> {
+            let payload = build_typed_event(&self.ctx, event_id, event)?;
+            ParsqlPostgresOutboxStore::append_in_tx(&self.tx, &self.outbox_table, &payload).await
+        }
+
         pub async fn commit(self) -> Result<(), OutboxError> {
-            self.tx
-                .commit()
-                .await
-                .map_err(|e| OutboxError::Other(format!("Failed to commit transaction: {e}")))
+            self.tx.commit().await.map_err(pg_to_outbox_error)
         }
 
         pub async fn rollback(self) -> Result<(), OutboxError> {
-            self.tx
-                .rollback()
-                .await
-                .map_err(|e| OutboxError::Other(format!("Failed to rollback transaction: {e}")))
+            self.tx.rollback().await.map_err(pg_to_outbox_error)
         }
     }
 }
@@ -92,8 +125,8 @@ pub use pg_uow::PgUnitOfWork;
 #[cfg(feature = "sqlite")]
 mod sqlite_uow {
     use super::*;
+    use crate::error::parsql_to_outbox_error;
     use crate::sqlite::ParsqlSqliteOutboxStore;
-    use clrinf_core::outbox::OutboxError;
     use parsql_core::error::ParsqlError;
     use parsql_sqlite::{AsyncSqlitePool, Transaction};
 
@@ -117,6 +150,21 @@ mod sqlite_uow {
             }
         }
 
+        pub fn try_new(
+            tx: &'t Transaction<'c>,
+            ctx: &RequestContext,
+            outbox_table: impl Into<String>,
+        ) -> Result<Self, OutboxError> {
+            let outbox_table = outbox_table.into();
+            parsql_core::dialect::validate_identifier(&outbox_table)
+                .map_err(parsql_to_outbox_error)?;
+            Ok(Self {
+                tx,
+                ctx: ctx.clone(),
+                outbox_table,
+            })
+        }
+
         pub fn tx(&self) -> &'t Transaction<'c> {
             self.tx
         }
@@ -134,6 +182,17 @@ mod sqlite_uow {
             let event = build_context_event(&self.ctx, event_id, event_type, data);
             ParsqlSqliteOutboxStore::append_in_tx(self.tx, &self.outbox_table, &event)
         }
+
+        /// Publishes a typed [`CloudEventContract`] event inside the active transaction,
+        /// automatically stamping `EVENT_TYPE`, `SCHEMA_VERSION`, and [`RequestContext`].
+        pub fn publish<E: CloudEventContract + serde::Serialize>(
+            &self,
+            event_id: &str,
+            event: &E,
+        ) -> Result<(), OutboxError> {
+            let payload = build_typed_event(&self.ctx, event_id, event)?;
+            ParsqlSqliteOutboxStore::append_in_tx(self.tx, &self.outbox_table, &payload)
+        }
     }
 
     /// Executes `f` inside an atomic SQLite transaction (`AsyncSqlitePool::transaction`) with a
@@ -150,6 +209,7 @@ mod sqlite_uow {
     {
         let ctx_cloned = ctx.clone();
         let table = outbox_table.into();
+        parsql_core::dialect::validate_identifier(&table)?;
         pool.transaction(move |tx| {
             let uow = SqliteUnitOfWork::new(tx, &ctx_cloned, table);
             f(&uow)
@@ -214,5 +274,52 @@ mod tests {
         assert_eq!(delivered[0].event["correlation_id"], "corr-123");
         assert_eq!(delivered[0].event["causation_id"], "caus-456");
         assert_eq!(delivered[0].event["type"], "NoteCreated");
+    }
+
+    #[derive(serde::Serialize)]
+    struct NotePublished {
+        note_id: String,
+    }
+
+    impl CloudEventContract for NotePublished {
+        const EVENT_TYPE: &'static str = "notes.note_published";
+        const SCHEMA_VERSION: u32 = 2;
+    }
+
+    #[tokio::test]
+    async fn sqlite_uow_publish_typed_contract_and_rejects_bad_table_ident() {
+        let pool = AsyncSqlitePool::open_in_memory().await.unwrap();
+        let outbox = ParsqlSqliteOutboxStore::from_async_pool(pool.clone(), "typed_outbox").unwrap();
+        outbox.ensure_schema().await.unwrap();
+        let ctx = RequestContext::new("tenant-typed", "corr-999", "caus-888").unwrap();
+
+        let bad = run_sqlite_uow(&pool, &ctx, "bad;DROP TABLE typed_outbox", |_uow| Ok(())).await;
+        assert!(matches!(
+            bad,
+            Err(parsql_core::error::ParsqlError::InvalidIdentifier(_))
+        ));
+
+        run_sqlite_uow(&pool, &ctx, "typed_outbox", |uow| {
+            uow.publish(
+                "evt-typed-1",
+                &NotePublished {
+                    note_id: "n-42".into(),
+                },
+            )
+            .map_err(|e| parsql_core::error::ParsqlError::Other(e.to_string()))?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        let claimed = outbox.claim(10, 5_000).await.unwrap();
+        assert_eq!(claimed.len(), 1);
+        assert_eq!(claimed[0].event["tenant_id"], "tenant-typed");
+        assert_eq!(claimed[0].event["correlation_id"], "corr-999");
+        assert_eq!(claimed[0].event["causation_id"], "caus-888");
+        assert_eq!(claimed[0].event["event_id"], "evt-typed-1");
+        assert_eq!(claimed[0].event["type"], "notes.note_published");
+        assert_eq!(claimed[0].event["schema_version"], 2);
+        assert_eq!(claimed[0].event["data"]["note_id"], "n-42");
     }
 }

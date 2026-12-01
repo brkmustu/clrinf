@@ -1,3 +1,4 @@
+use crate::error::{parsql_to_outbox_error, sqlite_to_outbox_error};
 use crate::idempotency_schema::{decode_claim_row, IdempotencySchema};
 use crate::outbox_schema::{OutboxSchema, SqlDialectStyle};
 use async_trait::async_trait;
@@ -19,18 +20,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
 pub(crate) fn validate_table_name(name: &str) -> Result<(), String> {
-    let mut chars = name.chars();
-    let Some(first) = chars.next() else {
-        return Err("SQLite table name cannot be empty".into());
-    };
-    if !(first.is_ascii_alphabetic() || first == '_')
-        || !chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
-    {
-        return Err(format!(
-            "Invalid SQLite table name '{name}'; expected [a-zA-Z_][a-zA-Z0-9_]*"
-        ));
-    }
-    Ok(())
+    parsql_core::dialect::validate_identifier(name).map_err(|e| e.to_string())
 }
 
 pub(crate) fn now_ms() -> i64 {
@@ -73,19 +63,18 @@ impl SqliteBackend {
     }
 }
 
-fn init_outbox_schema(conn: &Connection, schema: &OutboxSchema) -> Result<(), String> {
-    schema.validate()?;
+fn init_outbox_schema(conn: &Connection, schema: &OutboxSchema) -> Result<(), OutboxError> {
+    schema.validate().map_err(OutboxError::Other)?;
     let ddl = schema.ddl_sql(SqlDialectStyle::Sqlite);
-    conn.execute_batch(&ddl)
-        .map_err(|e| format!("Failed to init outbox schema: {e}"))
+    conn.execute_batch(&ddl).map_err(sqlite_to_outbox_error)
 }
 
 fn sqlite_insert_outbox(
     conn: &Connection,
     schema: &OutboxSchema,
     event: &Value,
-) -> Result<Option<String>, String> {
-    let fields = schema.extract_event_fields(event).map_err(|e| e.to_string())?;
+) -> Result<(), OutboxError> {
+    let fields = schema.extract_event_fields(event)?;
     let now = now_ms();
     let sql = schema.insert_sql(SqlDialectStyle::Sqlite);
     let res = if let Some(ref tenant_id) = fields.tenant_id {
@@ -94,24 +83,13 @@ fn sqlite_insert_outbox(
         conn.execute(&sql, params![fields.event_id, fields.payload, now])
     };
     match res {
-        Ok(_) => Ok(None),
+        Ok(_) => Ok(()),
         Err(rusqlite::Error::SqliteFailure(err, _))
             if err.code == ErrorCode::ConstraintViolation =>
         {
-            Ok(Some(fields.event_id))
+            Err(OutboxError::Duplicate(fields.event_id))
         }
-        Err(e) => Err(format!("SQLite outbox append failed: {e}")),
-    }
-}
-
-fn sync_outbox_append(
-    conn: &Connection,
-    schema: &OutboxSchema,
-    event: &Value,
-) -> Result<(), OutboxError> {
-    match sqlite_insert_outbox(conn, schema, event).map_err(OutboxError::Other)? {
-        Some(dup_id) => Err(OutboxError::Duplicate(dup_id)),
-        None => Ok(()),
+        Err(e) => Err(sqlite_to_outbox_error(e)),
     }
 }
 
@@ -129,32 +107,28 @@ fn sync_outbox_claim(
     let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
     let has_tenant = schema.tenant_column.is_some();
 
-    let tx = conn
-        .transaction()
-        .map_err(|e| OutboxError::Other(format!("SQLite transaction failed: {e}")))?;
+    let tx = conn.transaction().map_err(sqlite_to_outbox_error)?;
     let select_sql = schema.select_claim_candidates_sql(SqlDialectStyle::Sqlite, true, false);
     let candidates: Vec<(Option<String>, String, String)> = {
-        let mut stmt = tx
-            .prepare(&select_sql)
-            .map_err(|e| OutboxError::Other(format!("SQLite prepare failed: {e}")))?;
+        let mut stmt = tx.prepare(&select_sql).map_err(sqlite_to_outbox_error)?;
         let mut out = Vec::new();
         if has_tenant {
             let rows = stmt
                 .query_map(params![now, limit_i64], |row| {
                     Ok((Some(row.get::<_, String>(0)?), row.get(1)?, row.get(2)?))
                 })
-                .map_err(|e| OutboxError::Other(format!("SQLite query failed: {e}")))?;
+                .map_err(sqlite_to_outbox_error)?;
             for row in rows {
-                out.push(row.map_err(|e| OutboxError::Other(format!("SQLite row failed: {e}")))?);
+                out.push(row.map_err(sqlite_to_outbox_error)?);
             }
         } else {
             let rows = stmt
                 .query_map(params![now, limit_i64], |row| {
                     Ok((None, row.get(0)?, row.get(1)?))
                 })
-                .map_err(|e| OutboxError::Other(format!("SQLite query failed: {e}")))?;
+                .map_err(sqlite_to_outbox_error)?;
             for row in rows {
-                out.push(row.map_err(|e| OutboxError::Other(format!("SQLite row failed: {e}")))?);
+                out.push(row.map_err(sqlite_to_outbox_error)?);
             }
         }
         out
@@ -172,13 +146,12 @@ fn sync_outbox_claim(
         } else {
             tx.execute(&update_sql, params![token, lease_until, event_id])
         }
-        .map_err(|e| OutboxError::Other(format!("SQLite claim update failed: {e}")))?;
+        .map_err(sqlite_to_outbox_error)?;
         let event: Value = serde_json::from_str(&payload_json)
             .map_err(|e| OutboxError::Other(format!("Failed to decode outbox event JSON: {e}")))?;
         deliveries.push(OutboxDelivery { event, token });
     }
-    tx.commit()
-        .map_err(|e| OutboxError::Other(format!("SQLite commit failed: {e}")))?;
+    tx.commit().map_err(sqlite_to_outbox_error)?;
     Ok(deliveries)
 }
 
@@ -202,7 +175,7 @@ impl ParsqlSqliteOutboxStore {
         schema.validate().map_err(OutboxError::Other)?;
         {
             let guard = SqliteBackend::lock_sync(&conn, "outbox").map_err(OutboxError::Other)?;
-            init_outbox_schema(&guard, &schema).map_err(OutboxError::Other)?;
+            init_outbox_schema(&guard, &schema)?;
         }
         Ok(Self {
             backend: SqliteBackend::Sync(conn),
@@ -230,8 +203,7 @@ impl ParsqlSqliteOutboxStore {
     }
 
     pub fn in_memory_with_schema(schema: OutboxSchema) -> Result<Self, OutboxError> {
-        let conn = Connection::open_in_memory()
-            .map_err(|e| OutboxError::Other(format!("Failed to open SQLite outbox: {e}")))?;
+        let conn = Connection::open_in_memory().map_err(sqlite_to_outbox_error)?;
         Self::from_conn_with_schema(Arc::new(Mutex::new(conn)), schema)
     }
 
@@ -248,15 +220,22 @@ impl ParsqlSqliteOutboxStore {
         conn: &Connection,
         schema: &OutboxSchema,
     ) -> Result<(), OutboxError> {
-        init_outbox_schema(conn, schema).map_err(OutboxError::Other)
+        init_outbox_schema(conn, schema)
     }
 
     pub async fn ensure_schema(&self) -> Result<(), OutboxError> {
         let schema = self.schema.clone();
-        self.backend
-            .run_with("outbox", move |conn| init_outbox_schema(conn, &schema))
-            .await
-            .map_err(OutboxError::Other)
+        match &self.backend {
+            SqliteBackend::Sync(conn) => {
+                let guard =
+                    SqliteBackend::lock_sync(conn, "outbox").map_err(OutboxError::Other)?;
+                init_outbox_schema(&guard, &schema)
+            }
+            SqliteBackend::Async(pool) => pool
+                .interact(move |conn| Ok(init_outbox_schema(conn, &schema)))
+                .await
+                .map_err(parsql_to_outbox_error)?,
+        }
     }
 
     /// Appends an outbox event inside an existing `parsql-sqlite` [`Transaction`].
@@ -275,7 +254,7 @@ impl ParsqlSqliteOutboxStore {
         event: &Value,
     ) -> Result<(), OutboxError> {
         schema.validate().map_err(OutboxError::Other)?;
-        sync_outbox_append(tx, schema, event)
+        sqlite_insert_outbox(tx, schema, event)
     }
 }
 
@@ -287,22 +266,12 @@ impl OutboxStore for ParsqlSqliteOutboxStore {
                 SqliteBackend::Sync(conn) => {
                     let guard =
                         SqliteBackend::lock_sync(conn, "outbox").map_err(OutboxError::Other)?;
-                    sync_outbox_append(&guard, &schema, &event)
+                    sqlite_insert_outbox(&guard, &schema, &event)
                 }
-                SqliteBackend::Async(pool) => {
-                    let outcome = pool
-                        .interact(move |conn| {
-                            sqlite_insert_outbox(conn, &schema, &event)
-                                .map_err(parsql_core::error::ParsqlError::Other)
-                        })
-                        .await
-                        .map_err(|e| OutboxError::Other(e.to_string()))?;
-                    if let Some(dup_id) = outcome {
-                        Err(OutboxError::Duplicate(dup_id))
-                    } else {
-                        Ok(())
-                    }
-                }
+                SqliteBackend::Async(pool) => pool
+                    .interact(move |conn| Ok(sqlite_insert_outbox(conn, &schema, &event)))
+                    .await
+                    .map_err(parsql_to_outbox_error)?,
             }
         })
     }
@@ -314,12 +283,17 @@ impl OutboxStore for ParsqlSqliteOutboxStore {
     ) -> Pin<Box<dyn Future<Output = OutboxResult<Vec<OutboxDelivery>>> + Send + '_>> {
         let schema = self.schema.clone();
         Box::pin(async move {
-            self.backend
-                .run_with("outbox", move |conn| {
-                    sync_outbox_claim(conn, &schema, limit, lease_ms).map_err(|e| e.to_string())
-                })
-                .await
-                .map_err(OutboxError::Other)
+            match &self.backend {
+                SqliteBackend::Sync(conn) => {
+                    let mut guard =
+                        SqliteBackend::lock_sync(conn, "outbox").map_err(OutboxError::Other)?;
+                    sync_outbox_claim(&mut guard, &schema, limit, lease_ms)
+                }
+                SqliteBackend::Async(pool) => pool
+                    .interact(move |conn| Ok(sync_outbox_claim(conn, &schema, limit, lease_ms)))
+                    .await
+                    .map_err(parsql_to_outbox_error)?,
+            }
         })
     }
 
@@ -334,22 +308,32 @@ impl OutboxStore for ParsqlSqliteOutboxStore {
         let token = token.to_owned();
         let schema = self.schema.clone();
         Box::pin(async move {
-            self.backend
-                .run_with("outbox", move |conn| {
-                    let sql = schema.ack_sql(SqlDialectStyle::Sqlite);
-                    let rows = if schema.tenant_column.is_some() {
-                        conn.execute(&sql, params![tenant_id, event_id, token])
-                    } else {
-                        conn.execute(&sql, params![event_id, token])
-                    }
-                    .map_err(|e| format!("SQLite ack failed: {e}"))?;
-                    if rows == 0 {
-                        return Err("outbox lease not found or token mismatch".into());
-                    }
-                    Ok(())
-                })
-                .await
-                .map_err(OutboxError::Other)
+            let run = move |conn: &Connection| -> OutboxResult<()> {
+                let sql = schema.ack_sql(SqlDialectStyle::Sqlite);
+                let rows = if schema.tenant_column.is_some() {
+                    conn.execute(&sql, params![tenant_id, event_id, token])
+                } else {
+                    conn.execute(&sql, params![event_id, token])
+                }
+                .map_err(sqlite_to_outbox_error)?;
+                if rows == 0 {
+                    return Err(OutboxError::Other(
+                        "outbox lease not found or token mismatch".into(),
+                    ));
+                }
+                Ok(())
+            };
+            match &self.backend {
+                SqliteBackend::Sync(conn) => {
+                    let guard =
+                        SqliteBackend::lock_sync(conn, "outbox").map_err(OutboxError::Other)?;
+                    run(&guard)
+                }
+                SqliteBackend::Async(pool) => pool
+                    .interact(move |conn| Ok(run(conn)))
+                    .await
+                    .map_err(parsql_to_outbox_error)?,
+            }
         })
     }
 
@@ -366,22 +350,73 @@ impl OutboxStore for ParsqlSqliteOutboxStore {
         let schema = self.schema.clone();
         Box::pin(async move {
             let available_at = now_ms().saturating_add(i64::try_from(delay_ms).unwrap_or(i64::MAX));
-            self.backend
-                .run_with("outbox", move |conn| {
-                    let sql = schema.retry_sql(SqlDialectStyle::Sqlite);
-                    let rows = if schema.tenant_column.is_some() {
-                        conn.execute(&sql, params![tenant_id, event_id, token, available_at])
-                    } else {
-                        conn.execute(&sql, params![event_id, token, available_at])
-                    }
-                    .map_err(|e| format!("SQLite retry update failed: {e}"))?;
-                    if rows == 0 {
-                        return Err("outbox lease not found or token mismatch".into());
-                    }
-                    Ok(())
-                })
-                .await
-                .map_err(OutboxError::Other)
+            let run = move |conn: &Connection| -> OutboxResult<()> {
+                let sql = schema.retry_sql(SqlDialectStyle::Sqlite);
+                let rows = if schema.tenant_column.is_some() {
+                    conn.execute(&sql, params![tenant_id, event_id, token, available_at])
+                } else {
+                    conn.execute(&sql, params![event_id, token, available_at])
+                }
+                .map_err(sqlite_to_outbox_error)?;
+                if rows == 0 {
+                    return Err(OutboxError::Other(
+                        "outbox lease not found or token mismatch".into(),
+                    ));
+                }
+                Ok(())
+            };
+            match &self.backend {
+                SqliteBackend::Sync(conn) => {
+                    let guard =
+                        SqliteBackend::lock_sync(conn, "outbox").map_err(OutboxError::Other)?;
+                    run(&guard)
+                }
+                SqliteBackend::Async(pool) => pool
+                    .interact(move |conn| Ok(run(conn)))
+                    .await
+                    .map_err(parsql_to_outbox_error)?,
+            }
+        })
+    }
+
+    fn dead_letter(
+        &self,
+        tenant_id: &str,
+        event_id: &str,
+        token: &str,
+        _reason: &str,
+    ) -> Pin<Box<dyn Future<Output = OutboxResult<()>> + Send + '_>> {
+        let tenant_id = tenant_id.to_owned();
+        let event_id = event_id.to_owned();
+        let token = token.to_owned();
+        let schema = self.schema.clone();
+        Box::pin(async move {
+            let run = move |conn: &Connection| -> OutboxResult<()> {
+                let sql = schema.dead_letter_sql(SqlDialectStyle::Sqlite);
+                let rows = if schema.tenant_column.is_some() {
+                    conn.execute(&sql, params![tenant_id, event_id, token])
+                } else {
+                    conn.execute(&sql, params![event_id, token])
+                }
+                .map_err(sqlite_to_outbox_error)?;
+                if rows == 0 {
+                    return Err(OutboxError::Other(
+                        "outbox lease not found or token mismatch".into(),
+                    ));
+                }
+                Ok(())
+            };
+            match &self.backend {
+                SqliteBackend::Sync(conn) => {
+                    let guard =
+                        SqliteBackend::lock_sync(conn, "outbox").map_err(OutboxError::Other)?;
+                    run(&guard)
+                }
+                SqliteBackend::Async(pool) => pool
+                    .interact(move |conn| Ok(run(conn)))
+                    .await
+                    .map_err(parsql_to_outbox_error)?,
+            }
         })
     }
 }
@@ -647,6 +682,7 @@ impl IdempotencyStore for ParsqlSqliteIdempotencyStore {
 
 fn init_crud_schema(conn: &Connection, table: &str) -> Result<(), String> {
     validate_table_name(table)?;
+    let idx_table = table.replace('.', "_");
     let ddl = format!(
         "CREATE TABLE IF NOT EXISTS {table} (
             tenant_id TEXT NOT NULL,
@@ -654,7 +690,7 @@ fn init_crud_schema(conn: &Connection, table: &str) -> Result<(), String> {
             payload TEXT NOT NULL,
             PRIMARY KEY (tenant_id, id)
         );
-        CREATE INDEX IF NOT EXISTS idx_{table}_tenant ON {table}(tenant_id);"
+        CREATE INDEX IF NOT EXISTS idx_{idx_table}_tenant ON {table}(tenant_id);"
     );
     conn.execute_batch(&ddl)
         .map_err(|e| format!("Failed to initialize table: {e}"))
@@ -1179,5 +1215,27 @@ mod tests {
             single_store.claim(&k2).await.unwrap(),
             IdempotencyClaim::Completed { .. }
         ));
+    }
+
+    #[tokio::test]
+    async fn sqlite_stores_reject_invalid_table_identifiers_and_support_dead_letter() {
+        for bad in ["", "1bad", "bad;DROP TABLE x", "a.b.c", "bad-name"] {
+            assert!(ParsqlSqliteOutboxStore::in_memory(bad).is_err());
+            assert!(ParsqlSqliteIdempotencyStore::in_memory(bad).is_err());
+            assert!(ParsqlSqliteCrudStore::<Item>::in_memory(bad).is_err());
+        }
+
+        let store = ParsqlSqliteOutboxStore::in_memory("dl_outbox").unwrap();
+        store
+            .append(json!({ "tenant_id": "t1", "event_id": "dl-1" }))
+            .await
+            .unwrap();
+        let batch = store.claim(5, 5_000).await.unwrap();
+        assert_eq!(batch.len(), 1);
+        store
+            .dead_letter("t1", "dl-1", &batch[0].token, "poison")
+            .await
+            .unwrap();
+        assert!(store.claim(5, 5_000).await.unwrap().is_empty());
     }
 }

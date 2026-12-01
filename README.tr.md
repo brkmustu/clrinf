@@ -48,7 +48,7 @@ clrinf lsp                         # IDE'ler için sıfır bağımlılıklı LSP
 
 **GitHub Actions:**
 ```yaml
-- uses: brkmustu/clrinf@v0.2.0
+- uses: brkmustu/clrinf@v0.2.1
   with:
     report-base-ref: origin/main
     sarif-file: clrinf.sarif
@@ -85,6 +85,13 @@ Yerleşik modülleri (CRM Deals, Contacts, Activities, CRM Suite, Authz/Cedar, C
 `core/` dizini zorunlu runtime değildir; dağıtık sistem ve modüler monolith referansları sunar:
 - **Tier-1:** [`core/rust/`](core/rust/README.md) (Edition 2024, Syn `RUST_ARCH001`, Axum `0.8`/CQRS, `clrinf-macros` CRUD, güvenlik/kimlik/health/limit katmanları, SQLite/PostgreSQL ve `clrinf-parsql` adaptörleri), [`core/csharp/`](core/csharp/README.md) (.NET 10, Roslyn `ARCH001–ARCH005`, `ClrinfCS.Generators` AOT CRUD, `EfCrudStore` / SQLite), [`core/typescript/`](core/typescript/README.md) (Bun, TS AST `ARCH_TS_001`, Event Inspector).
 - **Deneysel / Akış Köprüsü:** [`core/elixir/`](core/elixir/README.md) (OTP çekirdek, AST `ARCH_EX_001-004`, NATS canlı akış köprüsü).
+
+### 6. İsteğe Bağlı `parsql` Sinerjisi (Sıfır Kilitlenme, Üretim Çarpanı)
+`clrinf`, **`parsql`'i hiçbir zaman zorunlu tutmaz** — projelerinizde SQLx, Diesel, SeaORM, EF Core, Prisma, Ecto veya bellek içi adaptörlerle bağımsız şekilde çalışır. Ancak isteğe bağlı olarak **`parsql 0.6.1`** ile eşleştirildiğinde (`clrinf-parsql` + `[parsql]`), birlikte uçtan uca bir üretim ve güvenlik çarpanı üretir:
+- **Kaçışı olmayan derleme zamanı kullanıcı/kiracı izolasyonu:** `parsql.toml` içindeki `[scope.tables]` politikası derive struct'larını ve inline `sql_query!` / `sql_exec!` çağrılarını daha `cargo check` aşamasında korur; `clrinf doctor` varsa bu politikayı algılayıp `parsql_scope_policy` olarak raporlar.
+- **Birleşik IDE, SARIF ve hook teşhisleri:** `clrinf verify` ve `clrinf lsp` (v2 canlı overlay desteği), `parsql --format json` şema/migration bulgularını `[[forbid]]`, `[[boundaries]]` ve olay drift kontrolleriyle tek çıktıda birleştirir.
+- **Tip-güvenli sütunlar ve ACID Outbox:** `#[clrinf_crud(storage = "columns")]` tip-güvenli `parsql` CRUD struct'ları üretir; `clrinf_parsql::migrations::embedded()` SQLite/PostgreSQL/ScramDB outbox/idempotency/replay tablolarını getirir ve `CloudEventContract` olay sözleşmelerini doğrudan ACID transaction (`OutboxRelay`, `idempotency_middleware`) içine bağlar.
+- **Gözlemlenebilirlik ve gecikme uyarılı health probe'ları:** `QueryObserver` kilitsiz `AtomicU64` `QueryMetrics` / `QueryMetricsSnapshot` metriklerini toplar; `AsyncSqliteProbe`, `PgPoolProbe` ve `ScramDbProbe` eşik üzeri gecikmelerde `with_degraded_threshold(Duration)` ile `HealthState::Degraded` bildirir.
 
 ---
 

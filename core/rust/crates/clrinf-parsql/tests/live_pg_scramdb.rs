@@ -1,3 +1,5 @@
+#![cfg(any(feature = "postgres", feature = "scramdb"))]
+
 use clrinf_core::{
     crud::{CrudEntity, CrudError, CrudQuery, CrudStore},
     idempotency::{IdempotencyClaim, IdempotencyError, IdempotencyKey, IdempotencyStore},

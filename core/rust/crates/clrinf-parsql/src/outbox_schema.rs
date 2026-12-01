@@ -2,12 +2,15 @@
 
 use std::collections::BTreeSet;
 
+#[cfg(any(feature = "postgres", feature = "sqlite"))]
 use clrinf_core::outbox::OutboxError;
 use serde::{Deserialize, Serialize};
+#[cfg(any(feature = "postgres", feature = "sqlite"))]
 use serde_json::Value;
 
 /// Placeholder style for generated SQL statements.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg(any(feature = "postgres", feature = "sqlite", test))]
 #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
 pub(crate) enum SqlDialectStyle {
     /// PostgreSQL / ScramDB (`$1`, `$2`, ...).
@@ -16,6 +19,8 @@ pub(crate) enum SqlDialectStyle {
     Sqlite,
 }
 
+#[cfg(any(feature = "postgres", feature = "sqlite", test))]
+#[cfg_attr(not(any(feature = "postgres", feature = "sqlite")), allow(dead_code))]
 impl SqlDialectStyle {
     const fn placeholder(self, idx: usize) -> (&'static str, usize) {
         match self {
@@ -58,6 +63,7 @@ pub(crate) fn validate_sql_identifier(ident: &str, kind: &str) -> Result<(), Str
 }
 
 /// Extracted JSON fields prepared for an outbox `INSERT`.
+#[cfg(any(feature = "postgres", feature = "sqlite"))]
 pub(crate) struct ExtractedOutboxEvent {
     pub tenant_id: Option<String>,
     pub event_id: String,
@@ -82,6 +88,12 @@ pub struct OutboxSchema {
     pub available_at_ms_column: String,
     pub attempts_column: String,
     pub created_at_ms_column: String,
+}
+
+impl Default for OutboxSchema {
+    fn default() -> Self {
+        Self::default_for("clrinf_outbox")
+    }
 }
 
 impl OutboxSchema {
@@ -175,7 +187,7 @@ impl OutboxSchema {
 
     /// Validates table and column identifiers and ensures column names are distinct.
     pub fn validate(&self) -> Result<(), String> {
-        validate_sql_identifier(&self.table, "table")?;
+        parsql_core::dialect::validate_identifier(&self.table).map_err(|e| e.to_string())?;
         let mut seen = BTreeSet::new();
         let required = [
             ("event_id", self.event_id_column.as_str()),
@@ -200,6 +212,7 @@ impl OutboxSchema {
         Ok(())
     }
 
+    #[cfg(any(feature = "postgres", feature = "sqlite"))]
     pub(crate) fn extract_event_fields(
         &self,
         event: &Value,
@@ -236,7 +249,10 @@ impl OutboxSchema {
             payload,
         })
     }
+}
 
+#[cfg(any(feature = "postgres", feature = "sqlite"))]
+impl OutboxSchema {
     pub(crate) fn ddl_sql(&self, style: SqlDialectStyle) -> String {
         let int_ty = match style {
             SqlDialectStyle::Postgres => "BIGINT",
@@ -246,6 +262,7 @@ impl OutboxSchema {
             Some(t) => (format!("{t} TEXT NOT NULL,\n            "), format!("{t}, {}", self.event_id_column)),
             None => (String::new(), self.event_id_column.clone()),
         };
+        let idx_table = self.table.replace('.', "_");
         format!(
             "CREATE TABLE IF NOT EXISTS {table} (
             {tenant_def}{event_id} TEXT NOT NULL,
@@ -258,7 +275,7 @@ impl OutboxSchema {
             {created_at} {int_ty} NOT NULL,
             PRIMARY KEY ({pk_cols})
         );
-        CREATE INDEX IF NOT EXISTS idx_{table}_claim
+        CREATE INDEX IF NOT EXISTS idx_{idx_table}_claim
             ON {table}({status}, {available_at}, {lease_until});",
             table = self.table,
             tenant_def = tenant_def,
@@ -379,9 +396,9 @@ impl OutboxSchema {
         }
     }
 
-    pub(crate) fn ack_sql(&self, style: SqlDialectStyle) -> String {
+    fn lease_where_clause(&self, style: SqlDialectStyle) -> String {
         let (p1, p2, p3) = (style.ph(1), style.ph(2), style.ph(3));
-        let where_clause = match &self.tenant_column {
+        match &self.tenant_column {
             Some(tenant) => format!(
                 "{tenant} = {p1} AND {ev} = {p2} AND {tok} = {p3} AND {status} = 'claimed'",
                 ev = self.event_id_column,
@@ -394,11 +411,28 @@ impl OutboxSchema {
                 tok = self.lease_token_column,
                 status = self.status_column,
             ),
-        };
+        }
+    }
+
+    pub(crate) fn ack_sql(&self, style: SqlDialectStyle) -> String {
+        let where_clause = self.lease_where_clause(style);
         format!(
             "UPDATE {table} SET {status} = 'acked' WHERE {where_clause}",
             table = self.table,
             status = self.status_column,
+        )
+    }
+
+    pub(crate) fn dead_letter_sql(&self, style: SqlDialectStyle) -> String {
+        let where_clause = self.lease_where_clause(style);
+        format!(
+            "UPDATE {table}
+             SET {status} = 'dead_letter', {tok} = NULL, {lease_until} = NULL
+             WHERE {where_clause}",
+            table = self.table,
+            status = self.status_column,
+            tok = self.lease_token_column,
+            lease_until = self.lease_until_ms_column,
         )
     }
 

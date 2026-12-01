@@ -296,6 +296,43 @@ impl OutboxStore for PostgresOutboxStore {
             Ok(())
         })
     }
+
+    fn dead_letter(
+        &self,
+        tenant_id: &str,
+        event_id: &str,
+        token: &str,
+        _reason: &str,
+    ) -> Pin<Box<dyn Future<Output = OutboxResult<()>> + Send + '_>> {
+        let tenant_id = tenant_id.to_owned();
+        let event_id = event_id.to_owned();
+        let token = token.to_owned();
+        Box::pin(async move {
+            let client = self
+                .pool
+                .get()
+                .await
+                .map_err(|e| OutboxError::Other(format!("PostgreSQL pool error: {e}")))?;
+            let sql = format!(
+                "UPDATE {}
+                 SET status = 'dead_letter', lease_token = NULL, lease_until_ms = NULL
+                 WHERE tenant_id = $1 AND event_id = $2 AND lease_token = $3 AND status = 'claimed'",
+                self.table
+            );
+            let rows = client
+                .execute(&sql, &[&tenant_id, &event_id, &token])
+                .await
+                .map_err(|e| {
+                    OutboxError::Other(format!("PostgreSQL outbox dead_letter failed: {e}"))
+                })?;
+            if rows == 0 {
+                return Err(OutboxError::Other(
+                    "outbox lease not found or token mismatch".into(),
+                ));
+            }
+            Ok(())
+        })
+    }
 }
 
 #[cfg(test)]

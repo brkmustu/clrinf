@@ -147,6 +147,7 @@ pub struct CrudState<T: CrudEntity, S: CrudStore<T>> {
     pub store: Arc<S>,
     pub rules: Arc<CrudRuleRunner<T>>,
     pub hooks: Arc<CrudHookRunner<T>>,
+    pub allow_default_tenant: bool,
 }
 
 impl<T: CrudEntity, S: CrudStore<T>> Clone for CrudState<T, S> {
@@ -155,6 +156,7 @@ impl<T: CrudEntity, S: CrudStore<T>> Clone for CrudState<T, S> {
             store: Arc::clone(&self.store),
             rules: Arc::clone(&self.rules),
             hooks: Arc::clone(&self.hooks),
+            allow_default_tenant: self.allow_default_tenant,
         }
     }
 }
@@ -166,10 +168,19 @@ pub struct CrudListParams {
     pub search: Option<String>,
 }
 
-fn extract_context(ext: Option<Extension<RequestContext>>) -> Result<RequestContext, AppError> {
+fn extract_context(
+    ext: Option<Extension<RequestContext>>,
+    allow_default_tenant: bool,
+) -> Result<RequestContext, AppError> {
     match ext {
         Some(Extension(ctx)) => Ok(ctx),
-        None => RequestContext::new("default", "crud", "crud").map_err(|e| AppError::Internal(e.0)),
+        None if allow_default_tenant => {
+            RequestContext::new("default", "crud", "crud").map_err(|e| AppError::Internal(e.0))
+        }
+        None => Err(AppError::bad_request_code(
+            "MISSING_CONTEXT",
+            "RequestContext is required; mount context_middleware or opt into allow_default_tenant",
+        )),
     }
 }
 
@@ -178,9 +189,7 @@ fn map_crud_error(err: CrudError) -> AppError {
         CrudError::NotFound(m) => AppError::NotFound(m),
         CrudError::Conflict(m) => AppError::Conflict(m),
         CrudError::Validation(m) => AppError::BadRequest(m),
-        CrudError::RuleViolation(v) => {
-            AppError::BadRequest(format!("[{}] {}", v.error_code, v.message))
-        }
+        CrudError::RuleViolation(v) => AppError::from(v),
         CrudError::Storage(m) => AppError::Internal(m),
     }
 }
@@ -217,7 +226,7 @@ async fn create_handler<T: CrudMetadata, S: CrudStore<T>>(
     ext: Option<Extension<RequestContext>>,
     Json(dto): Json<T::CreateDto>,
 ) -> Result<Response, AppError> {
-    let ctx = extract_context(ext)?;
+    let ctx = extract_context(ext, state.allow_default_tenant)?;
     let id = T::Id::generate_id();
     let entity = T::from_create(id, ctx.tenant_id.clone(), dto);
     state
@@ -246,7 +255,7 @@ async fn list_handler<T: CrudMetadata, S: CrudStore<T>>(
     ext: Option<Extension<RequestContext>>,
     Query(params): Query<CrudListParams>,
 ) -> Result<Json<PagedResult<T>>, AppError> {
-    let ctx = extract_context(ext)?;
+    let ctx = extract_context(ext, state.allow_default_tenant)?;
     let query = CrudQuery {
         page: params.page.unwrap_or(1),
         page_size: params.page_size.unwrap_or(20),
@@ -265,7 +274,7 @@ async fn get_by_id_handler<T: CrudMetadata, S: CrudStore<T>>(
     ext: Option<Extension<RequestContext>>,
     Path(raw_id): Path<String>,
 ) -> Result<Response, AppError> {
-    let ctx = extract_context(ext)?;
+    let ctx = extract_context(ext, state.allow_default_tenant)?;
     let id = T::Id::from_str(&raw_id)
         .map_err(|_| AppError::BadRequest(format!("Invalid {} ID '{}'", T::ENTITY_NAME, raw_id)))?;
     let found = state
@@ -286,7 +295,7 @@ async fn update_handler<T: CrudMetadata, S: CrudStore<T>>(
     Path(raw_id): Path<String>,
     Json(dto): Json<T::UpdateDto>,
 ) -> Result<Response, AppError> {
-    let ctx = extract_context(ext)?;
+    let ctx = extract_context(ext, state.allow_default_tenant)?;
     let if_match = parse_if_match(&headers)?;
     let id = T::Id::from_str(&raw_id)
         .map_err(|_| AppError::BadRequest(format!("Invalid {} ID '{}'", T::ENTITY_NAME, raw_id)))?;
@@ -347,7 +356,7 @@ async fn delete_handler<T: CrudMetadata, S: CrudStore<T>>(
     ext: Option<Extension<RequestContext>>,
     Path(raw_id): Path<String>,
 ) -> Result<StatusCode, AppError> {
-    let ctx = extract_context(ext)?;
+    let ctx = extract_context(ext, state.allow_default_tenant)?;
     let id = T::Id::from_str(&raw_id)
         .map_err(|_| AppError::BadRequest(format!("Invalid {} ID '{}'", T::ENTITY_NAME, raw_id)))?;
     let existing = state
@@ -381,6 +390,7 @@ pub struct CrudRouterBuilder<T: CrudMetadata, S: CrudStore<T>> {
     store: Arc<S>,
     rules: Arc<CrudRuleRunner<T>>,
     hooks: Arc<CrudHookRunner<T>>,
+    allow_default_tenant: bool,
 }
 
 impl<T: CrudMetadata, S: CrudStore<T>> CrudRouterBuilder<T, S> {
@@ -389,6 +399,7 @@ impl<T: CrudMetadata, S: CrudStore<T>> CrudRouterBuilder<T, S> {
             store,
             rules: Arc::new(CrudRuleRunner::new()),
             hooks: Arc::new(CrudHookRunner::new()),
+            allow_default_tenant: false,
         }
     }
 
@@ -402,11 +413,19 @@ impl<T: CrudMetadata, S: CrudStore<T>> CrudRouterBuilder<T, S> {
         self
     }
 
+    /// Controls whether requests missing [`RequestContext`] fall back to the `"default"` tenant
+    /// instead of failing closed with `400 MISSING_CONTEXT` (defaults to `false`).
+    pub fn allow_default_tenant(mut self, allow: bool) -> Self {
+        self.allow_default_tenant = allow;
+        self
+    }
+
     pub fn build(self) -> Router {
         let state = CrudState {
             store: self.store,
             rules: self.rules,
             hooks: self.hooks,
+            allow_default_tenant: self.allow_default_tenant,
         };
         let ops = T::OPERATIONS;
 
@@ -616,5 +635,92 @@ mod tests {
             *events.lock().unwrap(),
             vec!["created:t1:1".to_string(), "updated:t1:2".to_string()]
         );
+    }
+
+    #[tokio::test]
+    async fn crud_router_fails_closed_without_context_and_supports_opt_in_default_tenant() {
+        let store = Arc::new(InMemoryCrudStore::<VersionedItem>::new());
+
+        let strict_app = CrudRouterBuilder::new(Arc::clone(&store)).build();
+        let missing_ctx = strict_app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/versioned")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing_ctx.status(), StatusCode::BAD_REQUEST);
+        let body: serde_json::Value =
+            serde_json::from_slice(&to_bytes(missing_ctx.into_body(), 4096).await.unwrap())
+                .unwrap();
+        assert_eq!(body["error_code"], "MISSING_CONTEXT");
+
+        let permissive_app = CrudRouterBuilder::new(store)
+            .allow_default_tenant(true)
+            .build();
+        let created = permissive_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/versioned")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"name":"default-tenant-item"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(created.status(), StatusCode::CREATED);
+        let item: VersionedItem =
+            serde_json::from_slice(&to_bytes(created.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(item.tenant_id, "default");
+    }
+
+    #[tokio::test]
+    async fn crud_rule_violation_preserves_status_hint_and_error_code() {
+        use clrinf_core::RuleResult;
+
+        let store = Arc::new(InMemoryCrudStore::<VersionedItem>::new());
+        let rules = Arc::new(CrudRuleRunner::<VersionedItem>::new().check_before_create(
+            0,
+            |entity, _| {
+                if entity.name == "dup" {
+                    RuleResult::failed_with_status(409, "DUPLICATE_NAME", "Duplicate name")
+                } else if entity.name == "denied" {
+                    RuleResult::failed_with_status(403, "POLICY_FORBID", "Forbidden name")
+                } else {
+                    RuleResult::failed("INVALID_NAME", "Invalid name")
+                }
+            },
+        ));
+
+        let app = crud_router(store, rules).layer(middleware::from_fn(context_middleware));
+
+        for (name, expected_status, expected_code) in [
+            ("dup", StatusCode::CONFLICT, "DUPLICATE_NAME"),
+            ("denied", StatusCode::FORBIDDEN, "POLICY_FORBID"),
+            ("other", StatusCode::UNPROCESSABLE_ENTITY, "INVALID_NAME"),
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/versioned")
+                        .header("x-tenant-id", "t1")
+                        .header("content-type", "application/json")
+                        .body(Body::from(format!(r#"{{"name":"{name}"}}"#)))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), expected_status);
+            let err: serde_json::Value =
+                serde_json::from_slice(&to_bytes(resp.into_body(), 4096).await.unwrap()).unwrap();
+            assert_eq!(err["error_code"], expected_code);
+        }
     }
 }

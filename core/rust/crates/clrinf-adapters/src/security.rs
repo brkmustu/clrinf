@@ -225,9 +225,11 @@ pub fn extract_cookie_token<'a>(headers: &'a HeaderMap, cookie_name: &str) -> Op
             continue;
         };
         for pair in raw.split(';') {
-            let mut parts = pair.trim().splitn(2, '=');
-            let name = parts.next()?.trim();
-            let val = parts.next()?.trim();
+            let Some((name, val)) = pair.split_once('=') else {
+                continue;
+            };
+            let name = name.trim();
+            let val = val.trim();
             if name == cookie_name && !val.is_empty() {
                 return Some(val);
             }
@@ -991,7 +993,8 @@ mod hmac_auth_impl {
             return None;
         }
         let mut out = [0u8; 32];
-        for (dst, pair) in out.iter_mut().zip(bytes.chunks_exact(2)) {
+        let (pairs, _) = bytes.as_chunks::<2>();
+        for (dst, pair) in out.iter_mut().zip(pairs) {
             let hi = hex_nibble(pair[0])?;
             let lo = hex_nibble(pair[1])?;
             *dst = (hi << 4) | lo;
@@ -1319,3 +1322,33 @@ pub(crate) use hmac_auth_impl::SecretBytes;
 pub use hmac_auth_impl::{HmacRequestAuth, canonical_signing_string};
 #[cfg(feature = "signed-token")]
 pub use signed_token_impl::SignedPayloadToken;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_cookie_token_handles_malformed_segments_trailing_semicolons_and_flags() {
+        let mut h1 = HeaderMap::new();
+        h1.insert(COOKIE, "clrinf_session=tok123; ".parse().unwrap());
+        assert_eq!(extract_cookie_token(&h1, "clrinf_session"), Some("tok123"));
+
+        let mut h2 = HeaderMap::new();
+        h2.insert(
+            COOKIE,
+            "HttpOnly; Secure; ; clrinf_session=tok456".parse().unwrap(),
+        );
+        assert_eq!(extract_cookie_token(&h2, "clrinf_session"), Some("tok456"));
+
+        let mut h3 = HeaderMap::new();
+        h3.insert(
+            COOKIE,
+            "prefs=dark; flagonly; empty=; clrinf_session=tok=789; tail"
+                .parse()
+                .unwrap(),
+        );
+        assert_eq!(extract_cookie_token(&h3, "clrinf_session"), Some("tok=789"));
+        assert_eq!(extract_cookie_token(&h3, "empty"), None);
+        assert_eq!(extract_cookie_token(&h3, "missing"), None);
+    }
+}

@@ -33,6 +33,12 @@ pub struct IdempotencySchema {
     pub updated_at_ms_column: Option<String>,
 }
 
+impl Default for IdempotencySchema {
+    fn default() -> Self {
+        Self::default_for("clrinf_idempotency")
+    }
+}
+
 impl IdempotencySchema {
     /// Creates an [`IdempotencySchema`] using the default `clrinf` column names on `table`.
     #[must_use]
@@ -129,8 +135,8 @@ impl IdempotencySchema {
 
     /// Validates table and column identifiers and ensures active column names are distinct.
     pub fn validate(&self) -> Result<(), IdempotencyError> {
-        validate_sql_identifier_named(&self.table, "idempotency", "table")
-            .map_err(IdempotencyError::Other)?;
+        parsql_core::dialect::validate_identifier(&self.table)
+            .map_err(|e| IdempotencyError::Other(e.to_string()))?;
         let mut seen = BTreeSet::new();
         let mut check_col = |kind: &str, col: &str| -> Result<(), IdempotencyError> {
             validate_sql_identifier_named(col, "idempotency", kind)
@@ -166,6 +172,7 @@ impl IdempotencySchema {
 }
 
 #[cfg(any(feature = "postgres", feature = "sqlite", test))]
+#[cfg_attr(not(any(feature = "postgres", feature = "sqlite")), allow(dead_code))]
 impl IdempotencySchema {
     fn pk_columns(&self) -> String {
         let mut cols = Vec::with_capacity(3);
@@ -216,8 +223,9 @@ impl IdempotencySchema {
             defs.push(format!("{upd} {int_ty} NOT NULL"));
         }
         defs.push(format!("PRIMARY KEY ({})", self.pk_columns()));
+        let idx_table = self.table.replace('.', "_");
         format!(
-            "CREATE TABLE IF NOT EXISTS {table} (\n    {cols}\n);\nCREATE INDEX IF NOT EXISTS idx_{table}_expires\n    ON {table}({expires});",
+            "CREATE TABLE IF NOT EXISTS {table} (\n    {cols}\n);\nCREATE INDEX IF NOT EXISTS idx_{idx_table}_expires\n    ON {table}({expires});",
             table = self.table,
             cols = defs.join(",\n    "),
             expires = self.expires_at_ms_column,

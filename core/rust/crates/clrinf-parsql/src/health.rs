@@ -1,17 +1,54 @@
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+fn build_probe_report(
+    name: &str,
+    ok: bool,
+    elapsed: std::time::Duration,
+    degraded_threshold: Option<std::time::Duration>,
+    failure_detail: &'static str,
+) -> clrinf_core::health::ProbeReport {
+    use clrinf_core::health::{HealthState, ProbeReport};
+
+    let latency_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
+    if !ok {
+        ProbeReport {
+            name: name.to_string(),
+            state: HealthState::Unhealthy,
+            detail: Some(failure_detail.into()),
+            latency_ms,
+        }
+    } else if degraded_threshold.is_some_and(|threshold| elapsed >= threshold) {
+        ProbeReport {
+            name: name.to_string(),
+            state: HealthState::Degraded,
+            detail: Some("Database health check latency exceeded threshold".into()),
+            latency_ms,
+        }
+    } else {
+        ProbeReport {
+            name: name.to_string(),
+            state: HealthState::Healthy,
+            detail: None,
+            latency_ms,
+        }
+    }
+}
+
 #[cfg(feature = "sqlite")]
 mod sqlite_probe {
-    use clrinf_core::health::{HealthProbe, HealthState, ProbeReport};
+    use super::build_probe_report;
+    use clrinf_core::health::{HealthProbe, ProbeReport};
     use parsql_core::error::ParsqlError;
     use parsql_sqlite::AsyncSqlitePool;
     use std::future::Future;
     use std::pin::Pin;
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
 
     /// [`HealthProbe`] checking connectivity of a [`parsql_sqlite::AsyncSqlitePool`] via `SELECT 1`.
     #[derive(Clone)]
     pub struct AsyncSqliteProbe {
         name: String,
         pool: AsyncSqlitePool,
+        degraded_threshold: Option<Duration>,
     }
 
     impl AsyncSqliteProbe {
@@ -19,7 +56,13 @@ mod sqlite_probe {
             Self {
                 name: name.into(),
                 pool,
+                degraded_threshold: None,
             }
+        }
+
+        pub fn with_degraded_threshold(mut self, threshold: Duration) -> Self {
+            self.degraded_threshold = Some(threshold);
+            self
         }
     }
 
@@ -38,21 +81,13 @@ mod sqlite_probe {
                             .map_err(|e| ParsqlError::Database(e.to_string()))
                     })
                     .await;
-                let latency_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
-                match res {
-                    Ok(_) => ProbeReport {
-                        name: self.name.clone(),
-                        state: HealthState::Healthy,
-                        detail: None,
-                        latency_ms,
-                    },
-                    Err(_) => ProbeReport {
-                        name: self.name.clone(),
-                        state: HealthState::Unhealthy,
-                        detail: Some("SQLite health check failed".into()),
-                        latency_ms,
-                    },
-                }
+                build_probe_report(
+                    &self.name,
+                    res.is_ok(),
+                    start.elapsed(),
+                    self.degraded_threshold,
+                    "SQLite health check failed",
+                )
             })
         }
     }
@@ -63,17 +98,19 @@ pub use sqlite_probe::AsyncSqliteProbe;
 
 #[cfg(feature = "postgres")]
 mod pg_probe {
-    use clrinf_core::health::{HealthProbe, HealthState, ProbeReport};
+    use super::build_probe_report;
+    use clrinf_core::health::{HealthProbe, ProbeReport};
     use parsql_deadpool_postgres::Pool;
     use std::future::Future;
     use std::pin::Pin;
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
 
     /// [`HealthProbe`] checking connectivity of a `parsql-deadpool-postgres` [`Pool`] via `SELECT 1`.
     #[derive(Clone)]
     pub struct PgPoolProbe {
         name: String,
         pool: Pool,
+        degraded_threshold: Option<Duration>,
     }
 
     impl PgPoolProbe {
@@ -81,7 +118,13 @@ mod pg_probe {
             Self {
                 name: name.into(),
                 pool,
+                degraded_threshold: None,
             }
+        }
+
+        pub fn with_degraded_threshold(mut self, threshold: Duration) -> Self {
+            self.degraded_threshold = Some(threshold);
+            self
         }
     }
 
@@ -102,21 +145,13 @@ mod pg_probe {
                     Ok::<(), String>(())
                 }
                 .await;
-                let latency_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
-                match ok {
-                    Ok(()) => ProbeReport {
-                        name: self.name.clone(),
-                        state: HealthState::Healthy,
-                        detail: None,
-                        latency_ms,
-                    },
-                    Err(_) => ProbeReport {
-                        name: self.name.clone(),
-                        state: HealthState::Unhealthy,
-                        detail: Some("PostgreSQL health check failed".into()),
-                        latency_ms,
-                    },
-                }
+                build_probe_report(
+                    &self.name,
+                    ok.is_ok(),
+                    start.elapsed(),
+                    self.degraded_threshold,
+                    "PostgreSQL health check failed",
+                )
             })
         }
     }
@@ -133,6 +168,7 @@ mod scramdb_probe {
     use parsql_scramdb::{create_pool, ScramDbConfig};
     use std::future::Future;
     use std::pin::Pin;
+    use std::time::Duration;
 
     /// [`HealthProbe`] for ScramDB clusters/branches built on `parsql-scramdb` pooling.
     #[derive(Clone)]
@@ -145,6 +181,11 @@ mod scramdb_probe {
             Self {
                 inner: PgPoolProbe::new(name, pool),
             }
+        }
+
+        pub fn with_degraded_threshold(mut self, threshold: Duration) -> Self {
+            self.inner = self.inner.with_degraded_threshold(threshold);
+            self
         }
 
         pub fn from_config(
@@ -184,11 +225,18 @@ mod tests {
     use parsql_sqlite::AsyncSqlitePool;
 
     #[tokio::test]
-    async fn async_sqlite_probe_reports_healthy() {
+    async fn async_sqlite_probe_reports_healthy_and_degraded() {
         let pool = AsyncSqlitePool::open_in_memory().await.unwrap();
-        let probe = AsyncSqliteProbe::new("sqlite", pool);
+        let probe = AsyncSqliteProbe::new("sqlite", pool.clone());
         let report = probe.check().await;
         assert_eq!(report.name, "sqlite");
         assert_eq!(report.state, HealthState::Healthy);
+
+        let degraded_probe =
+            AsyncSqliteProbe::new("sqlite-slow", pool).with_degraded_threshold(std::time::Duration::ZERO);
+        let degraded = degraded_probe.check().await;
+        assert_eq!(degraded.name, "sqlite-slow");
+        assert_eq!(degraded.state, HealthState::Degraded);
+        assert!(degraded.detail.is_some());
     }
 }

@@ -15,7 +15,12 @@ CYAN='\033[0;36m'
 BOLD='\033[1m'
 NC='\033[0m' # No Color
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT_PATH="${BASH_SOURCE[0]:-}"
+if [ -n "${SCRIPT_PATH}" ] && [ -f "${SCRIPT_PATH}" ]; then
+    SCRIPT_DIR="$(cd "$(dirname "${SCRIPT_PATH}")" && pwd)"
+else
+    SCRIPT_DIR="$(pwd)"
+fi
 CODEGEN_DIR="${SCRIPT_DIR}/tools/clrinf-codegen"
 
 # Default install targets (FHS / XDG Compliant)
@@ -192,7 +197,10 @@ if [ "${FORCE_BUILD}" = false ]; then
             fi
 
             TMP_DIR=$(mktemp -d)
+            trap 'rm -rf "$TMP_DIR"' EXIT
             TAR_FILE="${TMP_DIR}/clrinf.tar.gz"
+            SHA_URL="${RELEASE_URL}.sha256"
+            SHA_FILE="${TMP_DIR}/clrinf.tar.gz.sha256"
 
             DOWNLOADED=false
             if command -v curl &> /dev/null; then
@@ -206,7 +214,44 @@ if [ "${FORCE_BUILD}" = false ]; then
             fi
 
             if [ "${DOWNLOADED}" = true ] && [ -f "${TAR_FILE}" ] && [ -s "${TAR_FILE}" ]; then
-                echo -e "${GREEN}✓ Downloaded pre-built archive. Extracting...${NC}"
+                SHA_DOWNLOADED=false
+                if command -v curl &> /dev/null; then
+                    if curl -fsSL "${SHA_URL}" -o "${SHA_FILE}" 2>/dev/null; then
+                        SHA_DOWNLOADED=true
+                    fi
+                elif command -v wget &> /dev/null; then
+                    if wget -q "${SHA_URL}" -O "${SHA_FILE}" 2>/dev/null; then
+                        SHA_DOWNLOADED=true
+                    fi
+                fi
+
+                if [ "${SHA_DOWNLOADED}" != true ] || [ ! -s "${SHA_FILE}" ]; then
+                    echo -e "${RED}❌ Failed to download SHA-256 checksum file: ${SHA_URL}${NC}"
+                    exit 1
+                fi
+
+                EXPECTED_SHA="$(awk 'NR==1 {print $1}' "${SHA_FILE}" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')"
+                if [ -z "${EXPECTED_SHA}" ] || [[ ! "${EXPECTED_SHA}" =~ ^[0-9a-f]{64}$ ]]; then
+                    echo -e "${RED}❌ Invalid SHA-256 checksum format in ${SHA_URL}${NC}"
+                    exit 1
+                fi
+
+                if command -v sha256sum &> /dev/null; then
+                    if ! printf '%s  %s\n' "${EXPECTED_SHA}" "${TAR_FILE}" | sha256sum -c - >/dev/null 2>&1; then
+                        echo -e "${RED}❌ SHA-256 checksum verification failed for ${TAR_FILE}${NC}"
+                        exit 1
+                    fi
+                elif command -v shasum &> /dev/null; then
+                    if ! printf '%s  %s\n' "${EXPECTED_SHA}" "${TAR_FILE}" | shasum -a 256 -c - >/dev/null 2>&1; then
+                        echo -e "${RED}❌ SHA-256 checksum verification failed for ${TAR_FILE}${NC}"
+                        exit 1
+                    fi
+                else
+                    echo -e "${RED}❌ Neither sha256sum nor shasum is available to verify archive checksum.${NC}"
+                    exit 1
+                fi
+
+                echo -e "${GREEN}✓ Downloaded and verified pre-built archive. Extracting...${NC}"
                 tar -xzf "${TAR_FILE}" -C "${TMP_DIR}"
                 
                 # Check for extracted binary

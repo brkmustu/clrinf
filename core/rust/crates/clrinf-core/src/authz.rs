@@ -151,6 +151,33 @@ impl Default for MultiTenantCedarAuthorizer {
     }
 }
 
+fn rule_matches(
+    rule: &CedarPolicyRule,
+    claims: &Claims,
+    op: &OperationClaim,
+    require_explicit_role: bool,
+) -> bool {
+    let role_match = match &rule.principal_role {
+        Some(role) => claims.roles.iter().any(|cr| cr == role),
+        None => !require_explicit_role,
+    };
+    let action_match = rule
+        .action
+        .as_ref()
+        .is_none_or(|a| a == &op.action || a == "*");
+    let res_match = rule
+        .resource_type
+        .as_ref()
+        .is_none_or(|rt| rt == &op.resource || rt == "*");
+    let tenant_match = !rule.require_tenant_match
+        || op
+            .resource_tenant_id
+            .as_deref()
+            .is_some_and(|rt| rt == claims.tenant_id);
+
+    role_match && action_match && res_match && tenant_match
+}
+
 impl AuthorizationService for MultiTenantCedarAuthorizer {
     fn authorize(
         &self,
@@ -166,7 +193,17 @@ impl AuthorizationService for MultiTenantCedarAuthorizer {
             let is_platform_admin = claims.roles.iter().any(|r| r == &platform_admin);
 
             for op in &required {
-                // 1. Multi-Tenant İzolasyon Kontrolü (Default Tenant Guard)
+                // 1. Cedar Forbid rules always win (even over PlatformAdmin)
+                for forbid_rule in rules.iter().filter(|r| !r.effect_permit) {
+                    if rule_matches(forbid_rule, &claims, op, false) {
+                        return Ok(AuthzDecision::deny(format!(
+                            "Explicit Cedar FORBID triggered for {}:{}",
+                            op.resource, op.action
+                        )));
+                    }
+                }
+
+                // 2. Default Multi-Tenant Isolation Guard
                 if let Some(ref res_tenant) = op.resource_tenant_id
                     && res_tenant != &claims.tenant_id
                     && !is_platform_admin
@@ -177,35 +214,12 @@ impl AuthorizationService for MultiTenantCedarAuthorizer {
                     ));
                 }
 
-                // PlatformAdmin tüm izin kurallarını bypass eder
+                // PlatformAdmin bypasses permit checks after explicit forbid checks pass
                 if is_platform_admin {
                     continue;
                 }
 
-                // 2. Cedar Forbid Kuralları Kontrolü (Forbid her zaman Permit'i ezer)
-                for forbid_rule in rules.iter().filter(|r| !r.effect_permit) {
-                    let role_match = forbid_rule
-                        .principal_role
-                        .as_ref()
-                        .is_none_or(|r| claims.roles.iter().any(|cr| cr == r));
-                    let action_match = forbid_rule
-                        .action
-                        .as_ref()
-                        .is_none_or(|a| a == &op.action || a == "*");
-                    let res_match = forbid_rule
-                        .resource_type
-                        .as_ref()
-                        .is_none_or(|rt| rt == &op.resource || rt == "*");
-
-                    if role_match && action_match && res_match {
-                        return Ok(AuthzDecision::deny(format!(
-                            "Explicit Cedar FORBID triggered for {}:{}",
-                            op.resource, op.action
-                        )));
-                    }
-                }
-
-                // 3. İzin Kontrolü (TenantAdmin, spesifik rol veya Claim)
+                // 3. Permit checks (TenantAdmin, specific role/claim, or Cedar Permit rule)
                 let is_tenant_admin = claims
                     .roles
                     .iter()
@@ -217,27 +231,10 @@ impl AuthorizationService for MultiTenantCedarAuthorizer {
                     .any(|r| r == &expected_permission || r == &op.resource);
 
                 if !is_tenant_admin && !has_role_permission {
-                    // Ek tanımlı Cedar permit kuralları kontrolü
-                    let mut permitted = false;
-                    for permit_rule in rules.iter().filter(|r| r.effect_permit) {
-                        let role_match = permit_rule
-                            .principal_role
-                            .as_ref()
-                            .is_some_and(|r| claims.roles.iter().any(|cr| cr == r));
-                        let action_match = permit_rule
-                            .action
-                            .as_ref()
-                            .is_none_or(|a| a == &op.action || a == "*");
-                        let res_match = permit_rule
-                            .resource_type
-                            .as_ref()
-                            .is_none_or(|rt| rt == &op.resource || rt == "*");
-
-                        if role_match && action_match && res_match {
-                            permitted = true;
-                            break;
-                        }
-                    }
+                    let permitted = rules
+                        .iter()
+                        .filter(|r| r.effect_permit)
+                        .any(|permit_rule| rule_matches(permit_rule, &claims, op, true));
 
                     if !permitted {
                         return Ok(AuthzDecision::deny(format!(

@@ -121,16 +121,11 @@ mod tests {
             ))
             .await
             .unwrap();
-        assert_eq!(res_del_blocked.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(res_del_blocked.status(), StatusCode::UNPROCESSABLE_ENTITY);
         let err_body: Value =
             serde_json::from_slice(&to_bytes(res_del_blocked.into_body(), 16384).await.unwrap())
                 .unwrap();
-        assert!(
-            err_body["message"]
-                .as_str()
-                .unwrap()
-                .contains("CATEGORY_PROTECTED")
-        );
+        assert_eq!(err_body["error_code"], "CATEGORY_PROTECTED");
 
         // 5. Create and list Brand
         let res_brand = app

@@ -1,7 +1,8 @@
 [package]
 name = "clrinf-adapters"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
+rust-version = "1.88"
 license = "Apache-2.0"
 description = "Axum transport and persistence adapters for clrinf-core"
 
@@ -16,7 +17,7 @@ signed-token = ["hmac-auth", "dep:base64"]
 jwt-hs256-rust-crypto = ["signed-token"]
 
 [dependencies]
-clrinf-core = { path = "../clrinf-core" }
+clrinf-core = { version = "0.2.1", path = "../clrinf-core" }
 async-trait = "0.1"
 axum = "0.8"
 tokio = { version = "1.38", features = ["sync", "time", "net", "signal"] }

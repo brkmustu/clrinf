@@ -7,12 +7,14 @@
 
 use crate::schema::{parse_schema_file, ParsedSchema};
 use crate::scan::{
-    collect_sources, contains_ident, event_annotations, ident_lines, AnnotationKind, SourceFile,
+    collect_sources_with_overlays, contains_ident, event_annotations, ident_lines, normalize_path_key,
+    AnnotationKind, SourceFile,
 };
 use crate::topology::IssueSeverity;
 use crate::validator::discover_files;
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone)]
@@ -151,6 +153,14 @@ pub fn raw_outbox_writes(file: &SourceFile) -> Vec<usize> {
 }
 
 pub fn detect(schema_dir: &Path, services: &[ServiceSource]) -> Result<DriftReport> {
+    detect_with_overlays(schema_dir, services, &HashMap::new())
+}
+
+pub fn detect_with_overlays(
+    schema_dir: &Path,
+    services: &[ServiceSource],
+    overlays: &HashMap<PathBuf, String>,
+) -> Result<DriftReport> {
     let mut schemas = Vec::new();
     for file in discover_files(schema_dir, &["json"])
         .with_context(|| format!("Reading schemas from {}", schema_dir.display()))?
@@ -161,13 +171,18 @@ pub fn detect(schema_dir: &Path, services: &[ServiceSource]) -> Result<DriftRepo
 
     let mut issues = Vec::new();
     for service in services {
-        let sources = collect_sources(&service.dir)?;
+        let sources = collect_sources_with_overlays(&service.dir, overlays)?;
+        let dir_key = normalize_path_key(&service.dir);
+        let dir_prefix = dir_key.trim_end_matches('/');
         let rel = |f: &SourceFile| {
-            f.path
-                .strip_prefix(&service.dir)
-                .unwrap_or(&f.path)
-                .display()
-                .to_string()
+            if let Ok(r) = f.path.strip_prefix(&service.dir) {
+                return r.display().to_string();
+            }
+            let fk = normalize_path_key(&f.path);
+            if let Some(r) = fk.strip_prefix(dir_prefix).and_then(|s| s.strip_prefix('/')) {
+                return r.to_string();
+            }
+            f.path.display().to_string()
         };
 
         for schema in &events {

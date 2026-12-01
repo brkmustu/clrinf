@@ -1,6 +1,6 @@
 #[cfg(feature = "http")]
 use clrinf_adapters::AppError;
-use clrinf_core::{crud::CrudError, replay::ReplayError};
+use clrinf_core::{crud::CrudError, outbox::OutboxError, replay::ReplayError};
 use parsql_core::error::{DbErrorKind, ParsqlError};
 
 fn is_unique_violation(msg: &str) -> bool {
@@ -126,6 +126,65 @@ pub fn parsql_to_crud_error(err: ParsqlError) -> CrudError {
             CrudError::Conflict(msg.clone())
         }
         other => CrudError::Storage(other.to_string()),
+    }
+}
+
+/// Converts a [`ParsqlError`] into a structured [`OutboxError::Database`] preserving
+/// driver SQLSTATE codes and retryability semantics.
+pub fn parsql_to_outbox_error(err: ParsqlError) -> OutboxError {
+    let sqlstate = err.sqlstate().map(str::to_owned);
+    let retryable = err.is_retryable() || matches!(err, ParsqlError::ConnectionPool(_));
+    OutboxError::Database {
+        message: err.to_string(),
+        sqlstate,
+        retryable,
+    }
+}
+
+#[cfg(feature = "postgres")]
+pub(crate) fn pg_pool_to_outbox_error(err: impl std::fmt::Display) -> OutboxError {
+    OutboxError::Database {
+        message: format!("PostgreSQL pool error: {err}"),
+        sqlstate: None,
+        retryable: true,
+    }
+}
+
+#[cfg(feature = "postgres")]
+pub(crate) fn pg_to_outbox_error(err: tokio_postgres::Error) -> OutboxError {
+    if let Some(db) = err.as_db_error() {
+        let code = db.code().code().to_string();
+        let parsed = ParsqlError::from_pg_sqlstate(&code, db.constraint(), err.to_string());
+        OutboxError::Database {
+            message: err.to_string(),
+            sqlstate: Some(code),
+            retryable: parsed.is_retryable(),
+        }
+    } else {
+        OutboxError::Database {
+            message: err.to_string(),
+            sqlstate: None,
+            retryable: true,
+        }
+    }
+}
+
+#[cfg(feature = "sqlite")]
+pub(crate) fn sqlite_to_outbox_error(err: rusqlite::Error) -> OutboxError {
+    match &err {
+        rusqlite::Error::SqliteFailure(ffi_err, _) => OutboxError::Database {
+            message: err.to_string(),
+            sqlstate: Some(ffi_err.extended_code.to_string()),
+            retryable: matches!(
+                ffi_err.code,
+                rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+            ),
+        },
+        _ => OutboxError::Database {
+            message: err.to_string(),
+            sqlstate: None,
+            retryable: false,
+        },
     }
 }
 
@@ -416,6 +475,30 @@ mod tests {
             replay_to_parsql_error(unavail),
             ParsqlError::ConnectionPool(_)
         ));
+    }
+
+    #[test]
+    fn parsql_to_outbox_error_preserves_sqlstate_and_retryability() {
+        let deadlock = ParsqlError::from_pg_sqlstate("40001", None, "serialization failure");
+        let mapped_deadlock = parsql_to_outbox_error(deadlock);
+        assert!(mapped_deadlock.is_retryable());
+        assert_eq!(mapped_deadlock.sqlstate(), Some("40001"));
+        assert!(matches!(
+            mapped_deadlock,
+            OutboxError::Database {
+                retryable: true,
+                ..
+            }
+        ));
+
+        let fk = ParsqlError::from_pg_sqlstate("23503", Some("fk_tenant"), "fk violation");
+        let mapped_fk = parsql_to_outbox_error(fk);
+        assert!(!mapped_fk.is_retryable());
+        assert_eq!(mapped_fk.sqlstate(), Some("23503"));
+
+        let pool_err = parsql_to_outbox_error(ParsqlError::ConnectionPool("timed out".into()));
+        assert!(pool_err.is_retryable());
+        assert_eq!(pool_err.sqlstate(), None);
     }
 
     #[cfg(feature = "http")]

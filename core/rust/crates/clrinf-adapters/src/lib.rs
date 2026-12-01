@@ -1,6 +1,7 @@
 pub mod crud;
 pub mod health;
 pub mod http;
+pub mod idempotency;
 #[cfg(feature = "jwt-ed25519")]
 pub mod jwt_ed25519;
 #[cfg(feature = "jwt-ed25519-rust-crypto")]
@@ -9,6 +10,7 @@ pub mod jwt_ed25519_pure;
 pub mod jwt_hs256_pure;
 pub mod limits;
 pub mod memory;
+pub mod outbox_relay;
 #[cfg(feature = "postgres")]
 pub mod postgres_crud;
 #[cfg(feature = "postgres")]
@@ -30,6 +32,7 @@ pub use http::{
     AppError, ContextConfig, ContextMode, CustomErrorFormatter, ErrorWireFormat, PreserveErrorBody,
     context_middleware, context_middleware_with, preserve_error_body, propagate_context,
 };
+pub use idempotency::{IdempotencyConfig, idempotency_middleware};
 #[cfg(feature = "jwt-ed25519")]
 pub use jwt_ed25519::Ed25519TokenService;
 #[cfg(all(feature = "jwt-ed25519-rust-crypto", not(feature = "jwt-ed25519")))]
@@ -40,6 +43,9 @@ pub use jwt_ed25519_pure::PureEd25519TokenService;
 pub use jwt_hs256_pure::PureHs256TokenService;
 pub use limits::{ConcurrencyGuard, KeyedConnectionLimiter, KeyedConnectionPermit};
 pub use memory::MemoryWorkflowStore;
+pub use outbox_relay::{
+    OutboxPublishError, OutboxPublisher, OutboxRelay, OutboxRelayConfig, RelayBatchStats,
+};
 #[cfg(feature = "postgres")]
 pub use postgres_crud::PostgresCrudStore;
 #[cfg(feature = "postgres")]

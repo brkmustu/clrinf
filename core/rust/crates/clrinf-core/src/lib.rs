@@ -19,7 +19,7 @@ pub mod transaction;
 pub use clock::{Clock, ManualClock, SystemClock};
 pub use context::{RequestContext, ValidationError};
 pub use dispatcher::{DispatchError, PipelinedHandler, Request, RequestHandler};
-pub use envelope::EventEnvelope;
+pub use envelope::{CloudEventContract, EventEnvelope};
 pub use error::ErrorEnvelope;
 pub use health::{HealthProbe, HealthState, ProbeReport};
 pub use replay::{ReplayError, ReplayGuard, ReplayResult};

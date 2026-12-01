@@ -60,6 +60,31 @@ runs:
         fi
 
         if curl -fsSL "${URL}" -o "${BIN_DIR}/clrinf.tar.gz" 2>/dev/null; then
+          SHA_URL="${URL}.sha256"
+          SHA_FILE="${BIN_DIR}/clrinf.tar.gz.sha256"
+          if ! curl -fsSL "${SHA_URL}" -o "${SHA_FILE}" 2>/dev/null; then
+            echo "::error::Failed to download SHA-256 checksum file ${SHA_URL}"
+            exit 1
+          fi
+          EXPECTED_SHA="$(awk 'NR==1 {print $1}' "${SHA_FILE}" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')"
+          if [ -z "${EXPECTED_SHA}" ] || [[ ! "${EXPECTED_SHA}" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::Invalid SHA-256 checksum format in ${SHA_URL}"
+            exit 1
+          fi
+          if command -v sha256sum >/dev/null 2>&1; then
+            if ! printf '%s  %s\n' "${EXPECTED_SHA}" "${BIN_DIR}/clrinf.tar.gz" | sha256sum -c - >/dev/null 2>&1; then
+              echo "::error::SHA-256 checksum mismatch for ${URL}"
+              exit 1
+            fi
+          elif command -v shasum >/dev/null 2>&1; then
+            if ! printf '%s  %s\n' "${EXPECTED_SHA}" "${BIN_DIR}/clrinf.tar.gz" | shasum -a 256 -c - >/dev/null 2>&1; then
+              echo "::error::SHA-256 checksum mismatch for ${URL}"
+              exit 1
+            fi
+          else
+            echo "::error::Neither sha256sum nor shasum available to verify ${URL}"
+            exit 1
+          fi
           tar -xzf "${BIN_DIR}/clrinf.tar.gz" -C "${BIN_DIR}"
           chmod +x "${BIN_DIR}/clrinf" "${BIN_DIR}/clrinf-codegen" || true
         elif [ -f "${GITHUB_ACTION_PATH}/tools/clrinf-codegen/Cargo.toml" ]; then
@@ -89,13 +114,31 @@ runs:
         }
 
         $downloaded = $false
+        $archiveDownloaded = $false
+        $zipPath = Join-Path $binDir 'clrinf.zip'
         try {
-          $zipPath = Join-Path $binDir 'clrinf.zip'
           Invoke-WebRequest -Uri $url -OutFile $zipPath -UseBasicParsing
+          $archiveDownloaded = (Test-Path $zipPath) -and ((Get-Item $zipPath).Length -gt 0)
+        } catch {
+          $archiveDownloaded = $false
+        }
+
+        if ($archiveDownloaded) {
+          $shaUrl = "$url.sha256"
+          $shaPath = Join-Path $binDir 'clrinf.zip.sha256'
+          Invoke-WebRequest -Uri $shaUrl -OutFile $shaPath -UseBasicParsing
+          $expectedHash = ((Get-Content -Path $shaPath -Raw).Trim() -split '\s+')[0].ToLowerInvariant()
+          if ($expectedHash -notmatch '^[0-9a-f]{64}$') {
+            Write-Error "Invalid SHA-256 checksum format in $shaUrl"
+            exit 1
+          }
+          $actualHash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actualHash -ne $expectedHash) {
+            Write-Error "SHA-256 checksum mismatch for $url (expected $expectedHash, got $actualHash)"
+            exit 1
+          }
           Expand-Archive -Path $zipPath -DestinationPath $binDir -Force
           $downloaded = Test-Path (Join-Path $binDir 'clrinf.exe')
-        } catch {
-          $downloaded = $false
         }
 
         if (-not $downloaded) {

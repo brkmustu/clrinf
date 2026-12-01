@@ -563,7 +563,12 @@ reason = "Domain must stay clean"
             "jsonrpc": "2.0",
             "method": "textDocument/didOpen",
             "params": {
-                "textDocument": { "uri": file_uri, "languageId": "csharp", "version": 1, "text": "" }
+                "textDocument": {
+                    "uri": file_uri,
+                    "languageId": "csharp",
+                    "version": 1,
+                    "text": "using App.Infrastructure.Db;\npublic class Bad {}\n"
+                }
             }
         }),
     );

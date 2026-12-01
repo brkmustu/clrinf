@@ -1,0 +1,63 @@
+# Architectural guardrails for the clrinf repository itself (dogfooding).
+
+[events]
+schema_dir = "tools/clrinf-codegen/schemas"
+
+[generated]
+protect = true
+
+[[forbid]]
+id = "core-no-axum"
+scope = "imports"
+extensions = ["rs"]
+paths = ["core/rust/crates/clrinf-core/src"]
+pattern = "axum"
+reason = "clrinf-core must remain transport-independent and free of HTTP framework dependencies."
+
+[[forbid]]
+id = "core-no-rusqlite"
+scope = "imports"
+extensions = ["rs"]
+paths = ["core/rust/crates/clrinf-core/src"]
+pattern = "rusqlite"
+reason = "clrinf-core must remain persistence-independent and free of SQLite driver dependencies."
+
+[[forbid]]
+id = "core-no-tokio-postgres"
+scope = "imports"
+extensions = ["rs"]
+paths = ["core/rust/crates/clrinf-core/src"]
+pattern = "tokio_postgres"
+reason = "clrinf-core must remain persistence-independent and free of Postgres driver dependencies."
+
+[[forbid]]
+id = "core-no-deadpool-postgres"
+scope = "imports"
+extensions = ["rs"]
+paths = ["core/rust/crates/clrinf-core/src"]
+pattern = "deadpool_postgres"
+reason = "clrinf-core must remain persistence-independent and free of connection pool dependencies."
+
+[[forbid]]
+id = "core-no-parsql"
+scope = "imports"
+extensions = ["rs"]
+paths = ["core/rust/crates/clrinf-core/src"]
+pattern = "parsql"
+reason = "clrinf-core must remain persistence-independent; parsql adapters belong in clrinf-parsql."
+
+[[forbid]]
+id = "codegen-no-tokio"
+scope = "imports"
+extensions = ["rs"]
+paths = ["tools/clrinf-codegen/src"]
+pattern = "tokio"
+reason = "clrinf-codegen must stay lightweight and synchronous without tokio runtime dependencies."
+
+[[forbid]]
+id = "codegen-no-parsql-lib"
+scope = "imports"
+extensions = ["rs"]
+paths = ["tools/clrinf-codegen/src"]
+pattern = "parsql"
+reason = "clrinf-codegen must shell out to the parsql CLI rather than linking parsql or parsql-migrations libraries."

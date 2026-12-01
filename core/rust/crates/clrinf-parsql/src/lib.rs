@@ -1,6 +1,7 @@
 pub mod error;
 pub mod health;
 pub mod idempotency_schema;
+pub mod migrations;
 pub mod observability;
 pub mod outbox_schema;
 #[cfg(feature = "postgres")]
@@ -18,7 +19,8 @@ pub use error::{
     ParsqlErrorMapper,
 };
 pub use error::{
-    parsql_to_crud_error, replay_to_parsql_error, ParsqlErrorExt, ParsqlResultExt, ReplayResultExt,
+    parsql_to_crud_error, parsql_to_outbox_error, replay_to_parsql_error, ParsqlErrorExt,
+    ParsqlResultExt, ReplayResultExt,
 };
 #[cfg(feature = "sqlite")]
 pub use health::AsyncSqliteProbe;
@@ -27,7 +29,8 @@ pub use health::PgPoolProbe;
 #[cfg(feature = "scramdb")]
 pub use health::ScramDbProbe;
 pub use idempotency_schema::IdempotencySchema;
-pub use observability::{observe_query, QueryObserver};
+pub use migrations::{embedded, EmbeddedMigration, MigrationDialect};
+pub use observability::{observe_query, QueryMetrics, QueryMetricsSnapshot, QueryObserver};
 pub use outbox_schema::OutboxSchema;
 #[cfg(feature = "postgres")]
 pub use postgres::{

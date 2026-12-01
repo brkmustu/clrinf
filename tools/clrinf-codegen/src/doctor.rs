@@ -278,7 +278,23 @@ pub fn run_with_fix(root: &Path, fix: bool) -> DoctorReport {
         }),
     }
 
-    // 6. Federated workers
+    // 6. parsql CLI vs Cargo.lock version check (when [parsql] / [[parsql]] is configured)
+    if let Some(r) = &rules
+        && !r.file.parsql.is_empty()
+    {
+        let cli_ver = detect_parsql_cli_version(root);
+        let lock_ver = find_cargo_lock_parsql_version(root, r);
+        checks.push(evaluate_parsql_version_check(
+            cli_ver.as_deref(),
+            lock_ver.as_deref(),
+        ));
+    }
+
+    if let Some(scope_check) = evaluate_parsql_scope_policy_check(root) {
+        checks.push(scope_check);
+    }
+
+    // 7. Federated workers
     let workers = WorkerManager::new().resolve_all_workers();
     let available: Vec<String> = workers
         .iter()
@@ -317,6 +333,189 @@ pub fn run_with_fix(root: &Path, fix: bool) -> DoctorReport {
 
     let ok = !checks.iter().any(|c| c.status == "fail");
     DoctorReport { ok, checks, fixed }
+}
+
+fn major_minor(version: &str) -> Option<(u64, u64)> {
+    let trimmed = version.trim().trim_start_matches('v');
+    let mut parts = trimmed.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor_raw = parts
+        .next()?
+        .split(['-', '+'])
+        .next()
+        .unwrap_or_default();
+    let minor = minor_raw.parse::<u64>().ok()?;
+    Some((major, minor))
+}
+
+fn parse_parsql_cli_version_from_json(raw: &str) -> Option<String> {
+    let val: serde_json::Value = serde_json::from_str(raw.trim()).ok()?;
+    if val.get("tool").and_then(|t| t.as_str()) != Some("parsql") {
+        return None;
+    }
+    val.get("version")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn parse_parsql_cli_version_from_text(raw: &str) -> Option<String> {
+    raw.split_whitespace()
+        .find(|tok| major_minor(tok).is_some())
+        .map(|tok| tok.trim_start_matches('v').to_string())
+}
+
+fn detect_parsql_cli_version(root: &Path) -> Option<String> {
+    if let Ok(out) = std::process::Command::new("parsql")
+        .args(["version", "--json"])
+        .current_dir(root)
+        .output()
+        && out.status.success()
+        && let Some(ver) = parse_parsql_cli_version_from_json(&String::from_utf8_lossy(&out.stdout))
+    {
+        return Some(ver);
+    }
+
+    if let Ok(out) = std::process::Command::new("parsql")
+        .arg("--version")
+        .current_dir(root)
+        .output()
+        && out.status.success()
+    {
+        return parse_parsql_cli_version_from_text(&String::from_utf8_lossy(&out.stdout));
+    }
+
+    None
+}
+
+fn parse_cargo_lock_parsql_version(lock_content: &str) -> Option<String> {
+    let parsed: toml::Value = toml::from_str(lock_content).ok()?;
+    let packages = parsed.get("package")?.as_array()?;
+    let mut fallback: Option<String> = None;
+    for pkg in packages {
+        let Some(name) = pkg.get("name").and_then(|n| n.as_str()) else {
+            continue;
+        };
+        let Some(ver) = pkg.get("version").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        if name == "parsql-core" {
+            return Some(ver.to_string());
+        }
+        if (name == "parsql" || name.starts_with("parsql-")) && fallback.is_none() {
+            fallback = Some(ver.to_string());
+        }
+    }
+    fallback
+}
+
+fn find_cargo_lock_parsql_version(root: &Path, rules: &Rules) -> Option<String> {
+    let mut candidates = Vec::new();
+    let mut push_unique = |path: std::path::PathBuf| {
+        if !candidates.contains(&path) {
+            candidates.push(path);
+        }
+    };
+
+    for cfg in &rules.file.parsql {
+        if let Some(manifest) = &cfg.cargo_manifest
+            && let Some(parent) = root.join(manifest).parent()
+        {
+            for ancestor in parent.ancestors() {
+                if !ancestor.starts_with(root) {
+                    break;
+                }
+                push_unique(ancestor.join("Cargo.lock"));
+                if ancestor == root {
+                    break;
+                }
+            }
+        }
+    }
+    for rel in [
+        "Cargo.lock",
+        "core/rust/Cargo.lock",
+        "core/rust/crates/clrinf-parsql/Cargo.lock",
+    ] {
+        push_unique(root.join(rel));
+    }
+
+    for lock_path in candidates {
+        if lock_path.is_file()
+            && let Ok(content) = std::fs::read_to_string(&lock_path)
+            && let Some(ver) = parse_cargo_lock_parsql_version(&content)
+        {
+            return Some(ver);
+        }
+    }
+    None
+}
+
+fn evaluate_parsql_version_check(cli_ver: Option<&str>, lock_ver: Option<&str>) -> DoctorCheck {
+    match (cli_ver, lock_ver) {
+        (None, _) => DoctorCheck {
+            name: "parsql".into(),
+            status: "fail".into(),
+            summary: "PARSQL_VERSION_MISMATCH: parsql CLI not found or failed to report version"
+                .into(),
+            hint: Some(
+                "Install parsql CLI (cargo install parsql-cli) matching your Cargo.lock version."
+                    .into(),
+            ),
+        },
+        (Some(cli), Some(lock)) => {
+            if let (Some(cli_mm), Some(lock_mm)) = (major_minor(cli), major_minor(lock))
+                && cli_mm == lock_mm
+            {
+                DoctorCheck {
+                    name: "parsql".into(),
+                    status: "pass".into(),
+                    summary: format!("parsql CLI {cli} matches Cargo.lock parsql {lock}"),
+                    hint: None,
+                }
+            } else {
+                DoctorCheck {
+                    name: "parsql".into(),
+                    status: "fail".into(),
+                    summary: format!(
+                        "PARSQL_VERSION_MISMATCH: parsql CLI {cli} does not match Cargo.lock parsql {lock}"
+                    ),
+                    hint: Some(format!(
+                        "Install parsql CLI matching major.minor of {lock} (e.g. cargo install parsql-cli --version \"^{lock}\")."
+                    )),
+                }
+            }
+        }
+        (Some(cli), None) => DoctorCheck {
+            name: "parsql".into(),
+            status: "pass".into(),
+            summary: format!("parsql CLI {cli} available"),
+            hint: None,
+        },
+    }
+}
+
+fn evaluate_parsql_scope_policy_check(root: &Path) -> Option<DoctorCheck> {
+    let config_path = root.join("parsql.toml");
+    let raw = std::fs::read_to_string(&config_path).ok()?;
+    let parsed: toml::Value = toml::from_str(&raw).ok()?;
+    let tables = parsed
+        .get("scope")
+        .and_then(|s| s.get("tables"))
+        .and_then(|t| t.as_table())?;
+    if tables.is_empty() {
+        return None;
+    }
+    Some(DoctorCheck {
+        name: "parsql_scope_policy".into(),
+        status: "pass".into(),
+        summary: format!(
+            "{} table(s) protected by compile-time [scope.tables] in parsql.toml",
+            tables.len()
+        ),
+        hint: None,
+    })
 }
 
 #[cfg(test)]
@@ -415,6 +614,115 @@ mod tests {
         assert_eq!(
             after.checks.iter().find(|c| c.name == "hooks").unwrap().status,
             "pass"
+        );
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn parsql_version_check_detects_match_mismatch_and_missing() {
+        assert_eq!(
+            parse_parsql_cli_version_from_json(r#"{"tool":"parsql","version":"0.6.0"}"#).as_deref(),
+            Some("0.6.0")
+        );
+        assert_eq!(
+            parse_parsql_cli_version_from_text("parsql 0.6.4").as_deref(),
+            Some("0.6.4")
+        );
+
+        let lock = r#"
+[[package]]
+name = "parsql-core"
+version = "0.6.0"
+"#;
+        assert_eq!(
+            parse_cargo_lock_parsql_version(lock).as_deref(),
+            Some("0.6.0")
+        );
+
+        let matched = evaluate_parsql_version_check(Some("0.6.4"), Some("0.6.0"));
+        assert_eq!(matched.status, "pass");
+
+        let mismatched = evaluate_parsql_version_check(Some("0.5.9"), Some("0.6.0"));
+        assert_eq!(mismatched.status, "fail");
+        assert!(mismatched.summary.contains("PARSQL_VERSION_MISMATCH"));
+        assert!(
+            mismatched
+                .hint
+                .as_deref()
+                .is_some_and(|h| h.contains("--version \"^0.6.0\"")),
+            "{:?}",
+            mismatched.hint
+        );
+
+        let missing = evaluate_parsql_version_check(None, Some("0.6.0"));
+        assert_eq!(missing.status, "fail");
+        assert!(missing.summary.contains("PARSQL_VERSION_MISMATCH"));
+    }
+
+    #[test]
+    fn find_cargo_lock_walks_ancestors_for_nested_manifest_and_prefers_parsql_core() {
+        let dir = std::env::temp_dir().join(format!(
+            "clrinf-doctor-ancestor-lock-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("services/billing/crates/api")).unwrap();
+        std::fs::write(
+            dir.join("services/billing/crates/api/Cargo.toml"),
+            "[package]\nname = \"billing-api\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("services/billing/Cargo.lock"),
+            concat!(
+                "[[package]]\nname = \"parsql-sqlite\"\nversion = \"0.6.1\"\n\n",
+                "[[package]]\nname = \"parsql-core\"\nversion = \"0.6.3\"\n",
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join(RULES_FILE),
+            "[parsql]\ncargo_manifest = \"services/billing/crates/api/Cargo.toml\"\n",
+        )
+        .unwrap();
+
+        let rules = Rules::load(&dir).unwrap().unwrap();
+        let found = find_cargo_lock_parsql_version(&dir, &rules);
+        assert_eq!(found.as_deref(), Some("0.6.3"));
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn parsql_scope_policy_check_is_optional_and_counts_protected_tables() {
+        let dir = std::env::temp_dir().join(format!(
+            "clrinf-doctor-scope-policy-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Without parsql.toml, no scope policy check is emitted.
+        assert!(evaluate_parsql_scope_policy_check(&dir).is_none());
+
+        // With parsql.toml lacking [scope.tables], still None.
+        std::fs::write(dir.join("parsql.toml"), "[migrations]\ndirectory = \"migrations\"\n")
+            .unwrap();
+        assert!(evaluate_parsql_scope_policy_check(&dir).is_none());
+
+        // With [scope.tables], reports pass check with exact table count.
+        std::fs::write(
+            dir.join("parsql.toml"),
+            "[scope.tables]\nvaults = \"user_id\"\nsessions = [\"tenant_id\", \"user_id\"]\n",
+        )
+        .unwrap();
+        let check = evaluate_parsql_scope_policy_check(&dir).expect("scope check expected");
+        assert_eq!(check.name, "parsql_scope_policy");
+        assert_eq!(check.status, "pass");
+        assert_eq!(
+            check.summary,
+            "2 table(s) protected by compile-time [scope.tables] in parsql.toml"
         );
 
         let _ = std::fs::remove_dir_all(dir);

@@ -43,7 +43,11 @@ if ($Help) {
     exit 0
 }
 
-$ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+if (-not [string]::IsNullOrEmpty($MyInvocation.MyCommand.Path)) {
+    $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+} else {
+    $ScriptDir = (Get-Location).Path
+}
 $CodegenDir = Join-Path $ScriptDir "tools\clrinf-codegen"
 
 $DefaultUserBin = Join-Path $env:LOCALAPPDATA "clrinf\bin"
@@ -176,6 +180,7 @@ if ($System -and -not (Test-IsAdmin)) {
 }
 
 $TargetBin = $null
+$tempFolder = $null
 
 function Get-PlatformTriple {
     $arch = if ([System.Environment]::Is64BitOperatingSystem) {
@@ -186,6 +191,7 @@ function Get-PlatformTriple {
     return "${arch}-pc-windows-msvc"
 }
 
+try {
 # 1. Önceden derlenmiş ikili dosyayı çözümleme
 if (-not $Build) {
     # İlk olarak çalışma alanında önceden derlenmiş ikili dosyayı ara
@@ -218,31 +224,57 @@ if (-not $Build) {
         foreach ($url in $urls) {
             $isZip = $url.EndsWith(".zip")
             $archiveFile = Join-Path $tempFolder ("clrinf_package" + $(if ($isZip) { ".zip" } else { ".tar.gz" }))
+            $downloadedArchive = $false
 
             try {
                 Invoke-WebRequest -Uri $url -OutFile $archiveFile -UseBasicParsing -ErrorAction Stop
-                if ((Test-Path $archiveFile) -and ((Get-Item $archiveFile).Length -gt 0)) {
-                    Write-Host "✓ Downloaded pre-built archive. Extracting..." -ForegroundColor Green
-                    if ($isZip) {
-                        Expand-Archive -Path $archiveFile -DestinationPath $tempFolder -Force
-                    } else {
-                        if (Get-Command tar.exe -ErrorAction SilentlyContinue) {
-                            tar.exe -xzf $archiveFile -C $tempFolder
-                        }
-                    }
-
-                    $extractedCandidate = Join-Path $tempFolder "clrinf-codegen.exe"
-                    if (-not (Test-Path $extractedCandidate)) {
-                        $extractedCandidate = Join-Path $tempFolder "clrinf.exe"
-                    }
-
-                    if (Test-Path $extractedCandidate) {
-                        $TargetBin = $extractedCandidate
-                        break
-                    }
-                }
+                $downloadedArchive = (Test-Path $archiveFile) -and ((Get-Item $archiveFile).Length -gt 0)
             } catch {
                 # Fall through to next URL or source build fallback
+                $downloadedArchive = $false
+            }
+
+            if ($downloadedArchive) {
+                $shaUrl = "$url.sha256"
+                $shaFile = "$archiveFile.sha256"
+                try {
+                    Invoke-WebRequest -Uri $shaUrl -OutFile $shaFile -UseBasicParsing -ErrorAction Stop
+                } catch {
+                    Write-Host "❌ Failed to download SHA-256 checksum file ($shaUrl): $_" -ForegroundColor Red
+                    exit 1
+                }
+
+                $expectedRaw = (Get-Content -Path $shaFile -Raw -ErrorAction Stop).Trim()
+                $expectedHash = ($expectedRaw -split '\s+')[0].ToLowerInvariant()
+                if ($expectedHash -notmatch '^[0-9a-f]{64}$') {
+                    Write-Host "❌ Invalid SHA-256 checksum format in $shaUrl" -ForegroundColor Red
+                    exit 1
+                }
+
+                $actualHash = (Get-FileHash -Path $archiveFile -Algorithm SHA256).Hash.ToLowerInvariant()
+                if ($actualHash -ne $expectedHash) {
+                    Write-Host "❌ SHA-256 checksum mismatch for $url (expected $expectedHash, got $actualHash)" -ForegroundColor Red
+                    exit 1
+                }
+
+                Write-Host "✓ Downloaded and verified pre-built archive. Extracting..." -ForegroundColor Green
+                if ($isZip) {
+                    Expand-Archive -Path $archiveFile -DestinationPath $tempFolder -Force
+                } else {
+                    if (Get-Command tar.exe -ErrorAction SilentlyContinue) {
+                        tar.exe -xzf $archiveFile -C $tempFolder
+                    }
+                }
+
+                $extractedCandidate = Join-Path $tempFolder "clrinf-codegen.exe"
+                if (-not (Test-Path $extractedCandidate)) {
+                    $extractedCandidate = Join-Path $tempFolder "clrinf.exe"
+                }
+
+                if (Test-Path $extractedCandidate) {
+                    $TargetBin = $extractedCandidate
+                    break
+                }
             }
         }
 
@@ -349,3 +381,8 @@ Write-Host "  clrinf verify --help"
 Write-Host "  clrinf catalog"
 Write-Host "  clrinf mcp --profile lean"
 Write-Host ""
+} finally {
+    if ($tempFolder -and (Test-Path $tempFolder)) {
+        Remove-Item -Recurse -Force $tempFolder -ErrorAction SilentlyContinue
+    }
+}

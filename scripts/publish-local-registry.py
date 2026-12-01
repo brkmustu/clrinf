@@ -106,19 +106,43 @@ def rewrite_adapters_manifest(staged_cargo: Path, vers: str) -> None:
 def rewrite_parsql_manifest(staged_cargo: Path, vers: str) -> None:
     text = staged_cargo.read_text(encoding="utf-8")
     new_text, count_core = re.subn(
-        r"clrinf-core\s*=\s*\{[^}]*\}",
-        f'clrinf-core = {{ version = "{vers}", registry = "local" }}',
+        r"(?m)^(?P<indent>[ \t]*)clrinf-core\s*=\s*\{[^}]*\}",
+        rf'\g<indent>clrinf-core = {{ version = "{vers}", registry = "local" }}',
         text,
     )
     new_text, count_adapters = re.subn(
-        r"clrinf-adapters\s*=\s*\{[^}]*\}",
-        f'clrinf-adapters = {{ version = "{vers}", registry = "local", default-features = false, optional = true }}',
+        r"(?m)^(?P<indent>[ \t]*)clrinf-adapters\s*=\s*\{[^}]*\}",
+        rf'\g<indent>clrinf-adapters = {{ version = "{vers}", registry = "local", default-features = false, optional = true }}',
         new_text,
     )
     if count_core != 1 or count_adapters != 1:
         raise RuntimeError(
             f"Expected 1 clrinf-core and 1 clrinf-adapters dependency in {staged_cargo}, got {count_core}/{count_adapters}"
         )
+
+    for parsql_dep in ("parsql-core", "parsql-sqlite", "parsql-deadpool-postgres", "parsql-scramdb"):
+        def _add_local_registry(match: re.Match[str]) -> str:
+            indent = match.group("indent")
+            str_ver = match.group("str_ver")
+            if str_ver is not None:
+                return f'{indent}{parsql_dep} = {{ version = "{str_ver}", registry = "local" }}'
+            inner = match.group("inner").strip().rstrip(", ")
+            if re.search(r"\bregistry\s*=", inner):
+                return match.group(0)
+            if not inner:
+                return f'{indent}{parsql_dep} = {{ registry = "local" }}'
+            return f'{indent}{parsql_dep} = {{ {inner}, registry = "local" }}'
+
+        new_text, count_p = re.subn(
+            rf'(?m)^(?P<indent>[ \t]*){re.escape(parsql_dep)}\s*=\s*(?:\{{(?P<inner>[^}}]*)\}}|"(?P<str_ver>[^"]*)")',
+            _add_local_registry,
+            new_text,
+        )
+        if count_p != 1:
+            raise RuntimeError(
+                f"Expected 1 {parsql_dep} dependency in {staged_cargo}, rewrote {count_p}"
+            )
+
     staged_cargo.write_text(new_text, encoding="utf-8", newline="\n")
 
 

@@ -260,6 +260,38 @@ impl OutboxStore for SqliteOutboxStore {
             Ok(())
         })
     }
+
+    fn dead_letter(
+        &self,
+        tenant_id: &str,
+        event_id: &str,
+        token: &str,
+        _reason: &str,
+    ) -> Pin<Box<dyn Future<Output = OutboxResult<()>> + Send + '_>> {
+        let tenant_id = tenant_id.to_owned();
+        let event_id = event_id.to_owned();
+        let token = token.to_owned();
+        Box::pin(async move {
+            let conn = self.lock_conn()?;
+            let sql = format!(
+                "UPDATE {}
+                 SET status = 'dead_letter', lease_token = NULL, lease_until_ms = NULL
+                 WHERE tenant_id = ?1 AND event_id = ?2 AND lease_token = ?3 AND status = 'claimed'",
+                self.table
+            );
+            let rows = conn
+                .execute(&sql, params![tenant_id, event_id, token])
+                .map_err(|e| {
+                    OutboxError::Other(format!("SQLite dead_letter update failed: {e}"))
+                })?;
+            if rows == 0 {
+                return Err(OutboxError::Other(
+                    "outbox lease not found or token mismatch".into(),
+                ));
+            }
+            Ok(())
+        })
+    }
 }
 
 #[cfg(test)]
@@ -290,6 +322,20 @@ mod tests {
         assert_eq!(batch2.len(), 1);
         store
             .acknowledge("tenant-1", "evt-1", &batch2[0].token)
+            .await
+            .unwrap();
+        assert!(store.claim(10, 5_000).await.unwrap().is_empty());
+
+        let ev2 = json!({
+            "tenant_id": "tenant-1",
+            "event_id": "evt-2",
+            "type": "WidgetFailed"
+        });
+        store.append(ev2).await.unwrap();
+        let batch3 = store.claim(10, 5_000).await.unwrap();
+        assert_eq!(batch3.len(), 1);
+        store
+            .dead_letter("tenant-1", "evt-2", &batch3[0].token, "permanent")
             .await
             .unwrap();
         assert!(store.claim(10, 5_000).await.unwrap().is_empty());

@@ -9,6 +9,7 @@
 
 use crate::ast::{self, ImportStmt, SourceLang};
 use anyhow::Result;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
@@ -155,10 +156,81 @@ pub fn event_annotations(content: &str) -> Vec<EventAnnotation> {
     out
 }
 
-/// Load one supported source file (`None` for unsupported extensions or unreadable files).
-pub fn load_source(path: &Path) -> Option<SourceFile> {
+/// Normalize a path for case/separator/UNC-prefix-insensitive comparison,
+/// resolving the deepest existing ancestor via `canonicalize` when possible.
+pub fn normalize_path_key(path: &Path) -> String {
+    let resolved = if let Ok(c) = std::fs::canonicalize(path) {
+        c
+    } else {
+        let mut cur = path.to_path_buf();
+        let mut tail = Vec::new();
+        while !cur.exists() {
+            let Some(name) = cur.file_name() else {
+                break;
+            };
+            tail.push(name.to_os_string());
+            if !cur.pop() {
+                break;
+            }
+        }
+        let mut base = std::fs::canonicalize(&cur).unwrap_or(cur);
+        for seg in tail.into_iter().rev() {
+            base.push(seg);
+        }
+        base
+    };
+    let s = resolved.to_string_lossy();
+    let trimmed = s.strip_prefix(r"\\?\").unwrap_or(&s);
+    let forward = trimmed.replace('\\', "/");
+    if cfg!(windows) {
+        forward.to_ascii_lowercase()
+    } else {
+        forward
+    }
+}
+
+/// True when two paths refer to the same location on disk (or in overlays).
+pub fn paths_match(a: &Path, b: &Path) -> bool {
+    a == b || normalize_path_key(a) == normalize_path_key(b)
+}
+
+/// True when `file` is equal to or nested inside `dir` (even if `file` does not exist on disk).
+pub fn path_inside(file: &Path, dir: &Path) -> bool {
+    let file_key = normalize_path_key(file);
+    let dir_key = normalize_path_key(dir);
+    let dir_prefix = dir_key.trim_end_matches('/');
+    file_key == dir_prefix
+        || file_key
+            .strip_prefix(dir_prefix)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// Look up an in-memory overlay buffer matching `path`.
+pub fn find_overlay<'a>(overlays: &'a HashMap<PathBuf, String>, path: &Path) -> Option<&'a String> {
+    if let Some(exact) = overlays.get(path) {
+        return Some(exact);
+    }
+    if overlays.is_empty() {
+        return None;
+    }
+    let target_key = normalize_path_key(path);
+    overlays
+        .iter()
+        .find(|(k, _)| normalize_path_key(k) == target_key)
+        .map(|(_, v)| v)
+}
+
+/// Load one supported source file, preferring in-memory `overlays` over disk.
+pub fn load_source_with_overlays(
+    path: &Path,
+    overlays: &HashMap<PathBuf, String>,
+) -> Option<SourceFile> {
     let lang = ast::detect_lang(path)?;
-    let content = std::fs::read_to_string(path).ok()?;
+    let content = if let Some(text) = find_overlay(overlays, path) {
+        text.clone()
+    } else {
+        std::fs::read_to_string(path).ok()?
+    };
     let generated = content.contains(GENERATED_MARKER);
     Some(SourceFile {
         path: path.to_path_buf(),
@@ -170,38 +242,92 @@ pub fn load_source(path: &Path) -> Option<SourceFile> {
 
 /// Recursively collect supported source files below `root`.
 pub fn collect_sources(root: &Path) -> Result<Vec<SourceFile>> {
+    collect_sources_with_overlays(root, &HashMap::new())
+}
+
+/// Recursively collect supported source files below `root`, substituting or adding
+/// in-memory `overlays` for open/unsaved editor buffers.
+pub fn collect_sources_with_overlays(
+    root: &Path,
+    overlays: &HashMap<PathBuf, String>,
+) -> Result<Vec<SourceFile>> {
     let mut files = Vec::new();
-    if !root.exists() {
-        return Ok(files);
+    let mut seen_keys = HashSet::new();
+
+    if root.exists() {
+        let walker = WalkDir::new(root).follow_links(false).into_iter().filter_entry(|entry| {
+            if entry.depth() == 0 || !entry.file_type().is_dir() {
+                return true;
+            }
+            entry
+                .file_name()
+                .to_str()
+                .is_none_or(|name| !SKIPPED_DIRS.contains(&name))
+        });
+        for entry in walker {
+            let entry = entry?;
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let Some(lang) = ast::detect_lang(entry.path()) else {
+                continue;
+            };
+            let content_opt = if let Some(text) = find_overlay(overlays, entry.path()) {
+                Some(text.clone())
+            } else {
+                std::fs::read_to_string(entry.path()).ok()
+            };
+            // Skip unreadable / non-UTF8 files rather than failing the whole scan.
+            if let Some(content) = content_opt {
+                if !overlays.is_empty() {
+                    seen_keys.insert(normalize_path_key(entry.path()));
+                }
+                let generated = content.contains(GENERATED_MARKER);
+                files.push(SourceFile {
+                    path: entry.path().to_path_buf(),
+                    lang,
+                    content,
+                    generated,
+                });
+            }
+        }
     }
-    let walker = WalkDir::new(root).follow_links(false).into_iter().filter_entry(|entry| {
-        if entry.depth() == 0 || !entry.file_type().is_dir() {
-            return true;
-        }
-        entry
-            .file_name()
-            .to_str()
-            .is_none_or(|name| !SKIPPED_DIRS.contains(&name))
-    });
-    for entry in walker {
-        let entry = entry?;
-        if !entry.file_type().is_file() {
-            continue;
-        }
-        let Some(lang) = ast::detect_lang(entry.path()) else {
-            continue;
-        };
-        // Skip unreadable / non-UTF8 files rather than failing the whole scan.
-        if let Ok(content) = std::fs::read_to_string(entry.path()) {
-            let generated = content.contains(GENERATED_MARKER);
-            files.push(SourceFile {
-                path: entry.path().to_path_buf(),
-                lang,
-                content,
-                generated,
-            });
+
+    if !overlays.is_empty() {
+        let root_key = normalize_path_key(root);
+        let root_prefix = root_key.trim_end_matches('/');
+        for (overlay_path, content) in overlays {
+            let Some(lang) = ast::detect_lang(overlay_path) else {
+                continue;
+            };
+            let file_key = normalize_path_key(overlay_path);
+            let Some(rel_suffix) = file_key.strip_prefix(root_prefix).and_then(|r| {
+                if r.is_empty() {
+                    Some("")
+                } else {
+                    r.strip_prefix('/')
+                }
+            }) else {
+                continue;
+            };
+            if rel_suffix
+                .split('/')
+                .any(|seg| SKIPPED_DIRS.iter().any(|s| s.eq_ignore_ascii_case(seg)))
+            {
+                continue;
+            }
+            if seen_keys.insert(file_key) {
+                let generated = content.contains(GENERATED_MARKER);
+                files.push(SourceFile {
+                    path: overlay_path.clone(),
+                    lang,
+                    content: content.clone(),
+                    generated,
+                });
+            }
         }
     }
+
     files.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(files)
 }

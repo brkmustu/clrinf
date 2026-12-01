@@ -4,6 +4,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
+/// Typed contract metadata for domain events published via transactional outbox units of work.
+pub trait CloudEventContract {
+    /// Canonical CloudEvents `type` identifier (e.g. `"orders.order_created"`).
+    const EVENT_TYPE: &'static str;
+    /// Monotonic schema version stamped onto published event envelopes.
+    const SCHEMA_VERSION: u32 = 1;
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct EventEnvelope {
     pub specversion: String,

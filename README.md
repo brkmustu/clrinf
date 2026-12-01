@@ -76,7 +76,7 @@ clrinf lsp                         # Starts zero-dependency LSP 3.17 stdio diagn
 
 **GitHub Actions:**
 ```yaml
-- uses: brkmustu/clrinf@v0.2.0
+- uses: brkmustu/clrinf@v0.2.1
   with:
     report-base-ref: origin/main
     sarif-file: clrinf.sarif
@@ -115,6 +115,13 @@ Copy ready-made domain & infrastructure modules (CRM Deals, Contacts, Activities
 The `core/` packages are optional reference implementations, never required to use the guardrail or contract CLI:
 - **Tier-1:** [`core/rust/`](core/rust/README.md) (Edition 2024, Syn `RUST_ARCH001`, Axum `0.8`/CQRS, `clrinf-macros` CRUD, security/auth/health/limits middlewares, SQLite/PostgreSQL & `clrinf-parsql` adapters), [`core/csharp/`](core/csharp/README.md) (.NET 10, Roslyn `ARCH001–ARCH005`, `ClrinfCS.Generators` AOT CRUD, Native `FrozenDictionary` dispatcher, `EfCrudStore` / SQLite adapters), [`core/typescript/`](core/typescript/README.md) (Bun, TS AST `ARCH_TS_001`, Event Inspector).
 - **Experimental / Streaming Bridge:** [`core/elixir/`](core/elixir/README.md) (OTP core, AST `ARCH_EX_001-004`, NATS live streaming bridge).
+
+### 6. Optional `parsql` Synergy (Zero Lock-In, Production Multiplier)
+`clrinf` **never requires `parsql`** — you can use SQLx, Diesel, SeaORM, EF Core, Prisma, Ecto, or pure in-memory adapters with zero friction. When you pair `clrinf 0.2.1` with **`parsql 0.6.1`** optionally (`clrinf-parsql` + `[parsql]` in `clrinf.rules.toml`), both tools compose into an end-to-end safety multiplier:
+- **Zero-escape compile-time tenant/user isolation:** `parsql` enforces `[scope.tables]` in `parsql.toml` (`#[scope]`, `scoped(...)`) across derive structs and inline SQL during `cargo check`; `clrinf doctor` automatically detects `parsql.toml` and surfaces `[PASS] parsql_scope_policy`.
+- **Unified IDE, SARIF & hook diagnostics:** `clrinf verify` and `clrinf lsp` (v2 live overlays) ingest `parsql --format json` migration/schema checks alongside `[[forbid]]`, `[[boundaries]]`, and event drift.
+- **Typed columns & ACID outbox:** `#[clrinf_crud(storage = "columns")]` emits typed `parsql` companion CRUD structs, `clrinf_parsql::migrations::embedded()` ships schema-ready SQLite/PostgreSQL/ScramDB outbox/idempotency/replay tables, and `CloudEventContract` binds domain event schemas directly into transactional UoW commits (`OutboxRelay`, `idempotency_middleware`).
+- **Observability & degraded probes:** `QueryObserver` records lock-free `AtomicU64` `QueryMetrics` / `QueryMetricsSnapshot`, and `AsyncSqliteProbe`, `PgPoolProbe`, and `ScramDbProbe` support `with_degraded_threshold(Duration)` to surface `HealthState::Degraded` before hard outages.
 
 ---
 

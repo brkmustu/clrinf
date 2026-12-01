@@ -1,8 +1,10 @@
 use clrinf_core::{
     auth::{AuthError, AuthResult, RevocationChecker},
     clock::{Clock, SystemClock},
-    replay::{ReplayError, ReplayGuard, ReplayResult},
+    replay::ReplayGuard,
 };
+#[cfg(any(feature = "postgres", feature = "sqlite"))]
+use clrinf_core::replay::{ReplayError, ReplayResult};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -77,6 +79,12 @@ pub struct ReplaySchema {
     pub time_unit: ReplayTimeUnit,
 }
 
+impl Default for ReplaySchema {
+    fn default() -> Self {
+        Self::default_for("clrinf_replay")
+    }
+}
+
 impl ReplaySchema {
     /// Standard scoped millisecond schema:
     /// `(scope, entry_key, expires_at_ms, updated_at_ms)` with `PRIMARY KEY (scope, entry_key)`.
@@ -134,7 +142,7 @@ impl ReplaySchema {
     }
 
     pub fn validate(&self) -> Result<(), String> {
-        validate_identifier("table name", &self.table)?;
+        parsql_core::dialect::validate_identifier(&self.table).map_err(|e| e.to_string())?;
         if let Some(scope) = &self.scope_column {
             validate_identifier("scope column", scope)?;
         }
@@ -146,6 +154,7 @@ impl ReplaySchema {
         Ok(())
     }
 
+    #[cfg(any(feature = "postgres", feature = "sqlite"))]
     fn pk_columns(&self) -> String {
         match &self.scope_column {
             Some(scope) => format!("{scope}, {}", self.key_column),
@@ -153,6 +162,7 @@ impl ReplaySchema {
         }
     }
 
+    #[cfg(any(feature = "postgres", feature = "sqlite"))]
     pub(crate) fn ddl(&self, int_type: &str) -> String {
         let mut cols = Vec::with_capacity(4);
         if let Some(scope) = &self.scope_column {
@@ -164,14 +174,16 @@ impl ReplaySchema {
             cols.push(format!("{upd} {int_type} NOT NULL"));
         }
         cols.push(format!("PRIMARY KEY ({})", self.pk_columns()));
+        let idx_table = self.table.replace('.', "_");
         format!(
-            "CREATE TABLE IF NOT EXISTS {table} (\n  {body}\n);\nCREATE INDEX IF NOT EXISTS idx_{table}_exp ON {table}({exp});",
+            "CREATE TABLE IF NOT EXISTS {table} (\n  {body}\n);\nCREATE INDEX IF NOT EXISTS idx_{idx_table}_exp ON {table}({exp});",
             table = self.table,
             body = cols.join(",\n  "),
             exp = self.expires_at_column
         )
     }
 
+    #[cfg(any(feature = "postgres", feature = "sqlite"))]
     fn delete_one_expired_sql(&self, p: &str) -> String {
         match &self.scope_column {
             Some(scope) => format!(
@@ -185,6 +197,7 @@ impl ReplaySchema {
         }
     }
 
+    #[cfg(any(feature = "postgres", feature = "sqlite"))]
     fn write_sql(&self, p: &str, do_update_on_conflict: bool) -> String {
         let mut cols = Vec::with_capacity(4);
         let mut idx = 1usize;
@@ -228,6 +241,7 @@ impl ReplaySchema {
         )
     }
 
+    #[cfg(any(feature = "postgres", feature = "sqlite"))]
     fn is_revoked_sql(&self, p: &str) -> String {
         match &self.scope_column {
             Some(scope) => format!(
@@ -241,6 +255,7 @@ impl ReplaySchema {
         }
     }
 
+    #[cfg(any(feature = "postgres", feature = "sqlite"))]
     fn purge_expired_sql(&self, p: &str) -> String {
         format!(
             "DELETE FROM {} WHERE {} <= {p}1",
