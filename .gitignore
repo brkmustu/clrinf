@@ -77,7 +77,8 @@ BenchmarkDotNet.Artifacts/
 # AI & Agent Artifacts / Internal Context
 !.context/
 .context/sessions/
-.agents/
+.agents/*
+!.agents/skills/
 .claude/
 .gemini/
 .opencode/
