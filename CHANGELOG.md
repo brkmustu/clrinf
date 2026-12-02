@@ -5,6 +5,18 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [0.2.2] - Unreleased
+
+### Added
+- **`clrinf-core` (`0.2.2`):**
+  - Added `FnSessionValidator<C, F>` and `session_validator_fn` (`clrinf_core::auth`) to wrap async closures `Fn(C) -> Fut` as `SessionValidator<C>` without manual trait implementation boilerplate.
+- **`clrinf-adapters` (`0.2.2`):**
+  - Added `BoundedNonceCache` (`clrinf_adapters::BoundedNonceCache` / `clrinf_adapters::security::BoundedNonceCache`) keyed by `(scope, nonce)` with TTL expiration, injectable `Clock`, poison-safe locking, expired-entry pruning, and deterministic earliest-expiry eviction under flood conditions (`len <= max_entries`).
+  - Added `TypedAuthConfig::with_session_check` closure builder delegating to `session_validator_fn` for ergonomic `VerifiedSession<C>` gating.
+
+### Changed
+- **Workspace Version Bump (`0.2.2`):** Bumped `clrinf-core`, `clrinf-macros`, `clrinf-adapters`, `clrinf-cli`, `clrinf-parsql`, and `clrinf-codegen` crate versions and internal `clrinf-*` dependency specs from `0.2.1` to `0.2.2` while preserving crates.io-ready `parsql-* = "0.6.1"` manifests.
+
 ## [0.2.1] - 2026-12-01
 
 ### Added

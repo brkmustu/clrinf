@@ -22,9 +22,9 @@ Official `parsql` persistence companion crate for the `clrinf` Rust ecosystem.
 
 ```toml
 [dependencies]
-clrinf-core = "0.2.1"
-clrinf-adapters = { version = "0.2.1", features = ["sqlite", "postgres", "jwt-ed25519-rust-crypto"] }
-clrinf-parsql = { version = "0.2.1", features = ["sqlite", "postgres", "scramdb"] }
+clrinf-core = "0.2.2"
+clrinf-adapters = { version = "0.2.2", features = ["sqlite", "postgres", "jwt-ed25519-rust-crypto"] }
+clrinf-parsql = { version = "0.2.2", features = ["sqlite", "postgres", "scramdb"] }
 parsql = { version = "0.6.1", features = ["sqlite", "scramdb-pool"] }
 ```
 

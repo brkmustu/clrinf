@@ -56,8 +56,8 @@ pub use runtime::{ServiceBuilder, graceful_shutdown_signal};
 #[cfg(feature = "signed-token")]
 pub use security::SignedPayloadToken;
 pub use security::{
-    AuthConfig, Authenticated, CidrAllowlist, EMPTY_SHA256_HEX, MissingOriginPolicy,
-    OptionalAuthenticated, OptionalVerifiedSession, OriginAllowlist, SameSite,
+    AuthConfig, Authenticated, BoundedNonceCache, CidrAllowlist, EMPTY_SHA256_HEX,
+    MissingOriginPolicy, OptionalAuthenticated, OptionalVerifiedSession, OriginAllowlist, SameSite,
     SessionCookieBuilder, TypedAuthConfig, VerifiedSession, apply_no_store_headers,
     auth_middleware, constant_time_eq, extract_bearer_or_cookie, extract_bearer_token,
     extract_cookie_token, extract_header_token, extract_query_param, extract_strict_bearer_token,

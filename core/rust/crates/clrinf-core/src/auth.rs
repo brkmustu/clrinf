@@ -109,3 +109,71 @@ pub trait SessionValidator<C: Send + Sync + 'static>: Send + Sync + 'static {
         claims: &C,
     ) -> Pin<Box<dyn Future<Output = AuthResult<()>> + Send + '_>>;
 }
+
+/// Closure-backed [`SessionValidator`] adapter avoiding boilerplate trait implementations.
+pub struct FnSessionValidator<C, F> {
+    f: F,
+    _marker: std::marker::PhantomData<fn(&C)>,
+}
+
+/// Wraps an async closure `Fn(C) -> Fut` into a [`FnSessionValidator`] implementing
+/// [`SessionValidator<C>`].
+pub fn session_validator_fn<C, F, Fut>(f: F) -> FnSessionValidator<C, F>
+where
+    C: Clone + Send + Sync + 'static,
+    F: Fn(C) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = AuthResult<()>> + Send + 'static,
+{
+    FnSessionValidator {
+        f,
+        _marker: std::marker::PhantomData,
+    }
+}
+
+impl<C, F, Fut> SessionValidator<C> for FnSessionValidator<C, F>
+where
+    C: Clone + Send + Sync + 'static,
+    F: Fn(C) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = AuthResult<()>> + Send + 'static,
+{
+    fn validate_session(
+        &self,
+        claims: &C,
+    ) -> Pin<Box<dyn Future<Output = AuthResult<()>> + Send + '_>> {
+        Box::pin((self.f)(claims.clone()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn fn_session_validator_delegates_to_async_closure() {
+        #[derive(Clone)]
+        struct TestClaims {
+            active: bool,
+        }
+
+        let validator = session_validator_fn(|claims: TestClaims| async move {
+            if claims.active {
+                Ok(())
+            } else {
+                Err(AuthError::SessionRevoked)
+            }
+        });
+
+        assert!(
+            validator
+                .validate_session(&TestClaims { active: true })
+                .await
+                .is_ok()
+        );
+        assert!(matches!(
+            validator
+                .validate_session(&TestClaims { active: false })
+                .await,
+            Err(AuthError::SessionRevoked)
+        ));
+    }
+}

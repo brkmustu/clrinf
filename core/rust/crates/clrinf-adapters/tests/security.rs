@@ -1495,3 +1495,176 @@ fn signed_payload_token_roundtrip_domain_separation_and_tampering() {
         Err(AuthError::InvalidToken(_))
     ));
 }
+
+#[test]
+fn bounded_nonce_cache_replay_expiry_scope_clock_and_flood_eviction() {
+    use clrinf_adapters::BoundedNonceCache;
+    use clrinf_core::{Clock, ManualClock};
+
+    // Capacity 0 clamps to >= 1
+    let tiny = BoundedNonceCache::new(0);
+    assert!(tiny.is_empty());
+    assert_eq!(tiny.len(), 0);
+    assert!(tiny.check_and_record_at("s", "n1", 100, 10));
+    assert_eq!(tiny.len(), 1);
+    assert!(tiny.check_and_record_at("s", "n2", 100, 10));
+    assert_eq!(tiny.len(), 1);
+
+    // Validation: empty/whitespace nonce & non-positive TTL rejected; empty scope allowed
+    let cache = BoundedNonceCache::new(4);
+    assert!(!cache.check_and_record_at("w1", "", 1_000, 30));
+    assert!(!cache.check_and_record_at("w1", "   \t\n", 1_000, 30));
+    assert!(!cache.check_and_record_at("w1", "valid-nonce", 1_000, 0));
+    assert!(!cache.check_and_record_at("w1", "valid-nonce", 1_000, -5));
+    assert!(cache.is_empty());
+    assert!(cache.check_and_record_at("", "empty-scope-nonce", 1_000, 30));
+    assert!(!cache.check_and_record_at("", "empty-scope-nonce", 1_029, 30));
+    assert!(cache.check_and_record_at("", "empty-scope-nonce", 1_030, 30));
+
+    // Fresh accepted, replay rejected within TTL, re-use accepted at/after expires_at
+    let scoped = BoundedNonceCache::new(8);
+    assert!(scoped.check_and_record_at("w1", "n1", 500, 60)); // expires at 560
+    assert!(!scoped.check_and_record_at("w1", "n1", 500, 60));
+    assert!(!scoped.check_and_record_at("w1", "n1", 559, 60));
+    assert!(scoped.check_and_record_at("w1", "n1", 560, 60));
+
+    // Scope isolation & delimiter-collision immunity
+    assert!(scoped.check_and_record_at("w2", "n1", 561, 60));
+    assert!(scoped.check_and_record_at("a:b", "c", 561, 60));
+    assert!(scoped.check_and_record_at("a", "b:c", 561, 60));
+    assert!(!scoped.check_and_record_at("a:b", "c", 562, 60));
+    assert!(!scoped.check_and_record_at("a", "b:c", 562, 60));
+
+    // Custom ManualClock via with_clock
+    let clock = Arc::new(ManualClock::from_secs(2_000));
+    let clocked = BoundedNonceCache::with_clock(4, Arc::clone(&clock) as Arc<dyn Clock>);
+    assert!(clocked.check_and_record("worker-1", "nonce-clk", 30));
+    assert!(!clocked.check_and_record("worker-1", "nonce-clk", 30));
+    clock.advance_secs(29);
+    assert!(!clocked.check_and_record("worker-1", "nonce-clk", 30));
+    clock.advance_secs(1);
+    assert!(clocked.check_and_record("worker-1", "nonce-clk", 30));
+    assert!(format!("{clocked:?}").contains("BoundedNonceCache"));
+
+    // Prunes expired entries before evicting active entries, and evicts earliest-expiring active
+    let evict_cache = BoundedNonceCache::new(2);
+    assert!(evict_cache.check_and_record_at("s", "short", 100, 10)); // exp 110
+    assert!(evict_cache.check_and_record_at("s", "long", 100, 100)); // exp 200
+    assert!(evict_cache.check_and_record_at("s", "new", 105, 50)); // exp 155; evicts "short" (exp 110)
+    assert_eq!(evict_cache.len(), 2);
+    assert!(!evict_cache.check_and_record_at("s", "long", 106, 50)); // "long" still protected
+    assert!(!evict_cache.check_and_record_at("s", "new", 106, 50)); // "new" still protected
+    assert!(evict_cache.check_and_record_at("s", "short", 106, 50)); // "short" was evicted
+
+    // Flood eviction test: inserting 3 * max_entries distinct nonces within TTL keeps len <= max_entries
+    let max_entries = 16;
+    let flood = BoundedNonceCache::new(max_entries);
+    for i in 0..(3 * max_entries) {
+        assert!(flood.check_and_record_at("flood", &format!("nonce-{i}"), 10_000, 300));
+        assert!(
+            flood.len() <= max_entries,
+            "cache length {} exceeded max_entries {} at step {i}",
+            flood.len(),
+            max_entries
+        );
+    }
+    assert_eq!(flood.len(), max_entries);
+}
+
+#[tokio::test]
+async fn typed_auth_config_with_session_check_gates_verified_session() {
+    use clrinf_adapters::{TypedAuthConfig, VerifiedSession, typed_auth_middleware};
+    use clrinf_core::auth::{AuthError, AuthResult, ClaimsContext, TypedTokenService};
+
+    #[derive(Clone)]
+    struct CheckClaims {
+        sub: String,
+        state: String,
+    }
+    impl ClaimsContext for CheckClaims {}
+
+    struct CheckVerifier;
+    impl TypedTokenService<CheckClaims> for CheckVerifier {
+        fn verify_claims(
+            &self,
+            token: &str,
+        ) -> Pin<Box<dyn Future<Output = AuthResult<CheckClaims>> + Send + '_>> {
+            let state = token.to_owned();
+            Box::pin(async move {
+                Ok(CheckClaims {
+                    sub: "user-1".into(),
+                    state,
+                })
+            })
+        }
+    }
+
+    let cfg = TypedAuthConfig::new(Arc::new(CheckVerifier)).with_session_check(
+        |claims: CheckClaims| async move {
+            match claims.state.as_str() {
+                "active" => Ok(()),
+                "revoked" => Err(AuthError::SessionRevoked),
+                _ => Err(AuthError::Forbidden("Device trust required".into())),
+            }
+        },
+    );
+
+    let app = Router::new()
+        .route(
+            "/check",
+            get(|VerifiedSession(c): VerifiedSession<CheckClaims>| async move { c.sub }),
+        )
+        .layer(middleware::from_fn_with_state(cfg, typed_auth_middleware));
+
+    // Valid session -> 200 OK
+    let ok = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/check")
+                .header("authorization", "Bearer active")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), StatusCode::OK);
+    assert_eq!(
+        to_bytes(ok.into_body(), 4096).await.unwrap(),
+        &b"user-1"[..]
+    );
+
+    // AuthError::SessionRevoked -> 401 TOKEN_REVOKED
+    let revoked = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/check")
+                .header("authorization", "Bearer revoked")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(revoked.status(), StatusCode::UNAUTHORIZED);
+    let rev_body: Value =
+        serde_json::from_slice(&to_bytes(revoked.into_body(), 4096).await.unwrap()).unwrap();
+    assert_eq!(rev_body["error_code"], "TOKEN_REVOKED");
+
+    // AuthError::Forbidden("...") -> 403 FORBIDDEN
+    let forbidden = app
+        .oneshot(
+            Request::builder()
+                .uri("/check")
+                .header("authorization", "Bearer untrusted-device")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
+    let forb_body: Value =
+        serde_json::from_slice(&to_bytes(forbidden.into_body(), 4096).await.unwrap()).unwrap();
+    assert_eq!(forb_body["error_code"], "FORBIDDEN");
+    assert_eq!(forb_body["message"], "Device trust required");
+}

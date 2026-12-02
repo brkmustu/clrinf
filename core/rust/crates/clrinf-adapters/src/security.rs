@@ -15,9 +15,9 @@ use clrinf_core::{
         AuthError, Claims, ClaimsContext, RevocationChecker, SessionValidator, TypedTokenService,
     },
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::marker::PhantomData;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 /// Policy controlling requests that do not carry an `Origin` HTTP header.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -367,6 +367,21 @@ impl<T, C> TypedAuthConfig<T, C> {
     pub fn with_session_validator(mut self, validator: Arc<dyn SessionValidator<C>>) -> Self {
         self.session_validator = Some(validator);
         self
+    }
+}
+
+impl<T, C> TypedAuthConfig<T, C>
+where
+    C: Clone + Send + Sync + 'static,
+{
+    /// Attaches an async closure as a stateful [`SessionValidator`], avoiding manual
+    /// `Pin<Box<dyn Future>>` trait implementation boilerplate.
+    pub fn with_session_check<F, Fut>(self, f: F) -> Self
+    where
+        F: Fn(C) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = clrinf_core::auth::AuthResult<()>> + Send + 'static,
+    {
+        self.with_session_validator(Arc::new(clrinf_core::auth::session_validator_fn(f)))
     }
 }
 
@@ -925,6 +940,104 @@ impl CidrAllowlist {
             .parse::<std::net::IpAddr>()
             .map(|ip| self.is_allowed_ip(ip))
             .unwrap_or(false)
+    }
+}
+
+/// Bounded in-memory nonce replay-protection cache keyed by `(scope, nonce)` with TTL
+/// expiration and deterministic earliest-expiry eviction under flood conditions.
+#[derive(Clone)]
+pub struct BoundedNonceCache {
+    entries: Arc<Mutex<HashMap<(String, String), i64>>>,
+    max_entries: usize,
+    clock: Arc<dyn clrinf_core::Clock>,
+}
+
+impl std::fmt::Debug for BoundedNonceCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let len = self.entries.lock().unwrap_or_else(|e| e.into_inner()).len();
+        f.debug_struct("BoundedNonceCache")
+            .field("max_entries", &self.max_entries)
+            .field("len", &len)
+            .finish_non_exhaustive()
+    }
+}
+
+impl BoundedNonceCache {
+    /// Creates a [`BoundedNonceCache`] backed by [`clrinf_core::SystemClock`] with capacity
+    /// clamped to at least `1`.
+    pub fn new(max_entries: usize) -> Self {
+        Self::with_clock(max_entries, Arc::new(clrinf_core::SystemClock))
+    }
+
+    /// Creates a [`BoundedNonceCache`] using an explicit [`clrinf_core::Clock`] implementation
+    /// (for deterministic testing) with capacity clamped to at least `1`.
+    pub fn with_clock(max_entries: usize, clock: Arc<dyn clrinf_core::Clock>) -> Self {
+        Self {
+            entries: Arc::new(Mutex::new(HashMap::new())),
+            max_entries: max_entries.max(1),
+            clock,
+        }
+    }
+
+    /// Checks whether `(scope, nonce)` is fresh at the configured clock's current second,
+    /// recording it until `now_secs + ttl_secs` when accepted.
+    pub fn check_and_record(&self, scope: &str, nonce: &str, ttl_secs: i64) -> bool {
+        self.check_and_record_at(scope, nonce, self.clock.now_secs(), ttl_secs)
+    }
+
+    /// Deterministic replay check at explicit Unix timestamp `now_secs` (seconds).
+    ///
+    /// Rejects empty/whitespace-only `nonce` or `ttl_secs <= 0`, rejects active replays
+    /// (`expires_at > now_secs`), prunes expired entries before evicting earliest-expiring
+    /// entries under flood conditions, and never exceeds `max_entries`.
+    pub fn check_and_record_at(
+        &self,
+        scope: &str,
+        nonce: &str,
+        now_secs: i64,
+        ttl_secs: i64,
+    ) -> bool {
+        if nonce.trim().is_empty() || ttl_secs <= 0 {
+            return false;
+        }
+
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let key = (scope.to_owned(), nonce.to_owned());
+        if entries
+            .get(&key)
+            .is_some_and(|&expires_at| expires_at > now_secs)
+        {
+            return false;
+        }
+
+        if entries.len() >= self.max_entries {
+            entries.retain(|_, exp| *exp > now_secs);
+            while entries.len() >= self.max_entries {
+                let Some(evict_key) = entries
+                    .iter()
+                    .min_by(|(k_a, exp_a), (k_b, exp_b)| {
+                        exp_a.cmp(exp_b).then_with(|| k_a.cmp(k_b))
+                    })
+                    .map(|(k, _)| k.clone())
+                else {
+                    break;
+                };
+                entries.remove(&evict_key);
+            }
+        }
+
+        entries.insert(key, now_secs.saturating_add(ttl_secs));
+        true
+    }
+
+    /// Returns the current number of stored nonce entries (including any unpruned expired ones).
+    pub fn len(&self) -> usize {
+        self.entries.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    /// Returns `true` when no entries are currently stored.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 }
 

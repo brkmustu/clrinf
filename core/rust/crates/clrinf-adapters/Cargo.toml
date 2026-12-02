@@ -1,6 +1,6 @@
 [package]
 name = "clrinf-adapters"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2024"
 rust-version = "1.88"
 license = "Apache-2.0"
@@ -17,7 +17,7 @@ signed-token = ["hmac-auth", "dep:base64"]
 jwt-hs256-rust-crypto = ["signed-token"]
 
 [dependencies]
-clrinf-core = { version = "0.2.1", path = "../clrinf-core" }
+clrinf-core = { version = "0.2.2", path = "../clrinf-core" }
 async-trait = "0.1"
 axum = "0.8"
 tokio = { version = "1.38", features = ["sync", "time", "net", "signal"] }

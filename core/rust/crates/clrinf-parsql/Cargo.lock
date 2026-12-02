@@ -174,7 +174,7 @@ dependencies = [
 
 [[package]]
 name = "clrinf-adapters"
-version = "0.2.0"
+version = "0.2.2"
 dependencies = [
  "async-trait",
  "axum",
@@ -188,7 +188,7 @@ dependencies = [
 
 [[package]]
 name = "clrinf-core"
-version = "0.2.0"
+version = "0.2.2"
 dependencies = [
  "async-trait",
  "chrono",
@@ -201,7 +201,7 @@ dependencies = [
 
 [[package]]
 name = "clrinf-parsql"
-version = "0.2.0"
+version = "0.2.2"
 dependencies = [
  "async-trait",
  "axum",
@@ -755,7 +755,9 @@ dependencies = [
 
 [[package]]
 name = "parsql-core"
-version = "0.6.0"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "879e131a32fc5e4baae1b0fa61b962934fefc674d093ed5f104831c747776879"
 dependencies = [
  "rusqlite",
  "thiserror",
@@ -764,7 +766,9 @@ dependencies = [
 
 [[package]]
 name = "parsql-deadpool-postgres"
-version = "0.6.0"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "715088319e2b68ecfc3b40de81c91893e1f37fc8a8cfbd1f098245f4a9fe2ea2"
 dependencies = [
  "async-trait",
  "deadpool-postgres",
@@ -775,7 +779,9 @@ dependencies = [
 
 [[package]]
 name = "parsql-macros"
-version = "0.6.0"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9cdda3d3dbe2b09c6a11d9a606180381622d9cf09e47b3eba339ebe356308782"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -784,7 +790,9 @@ dependencies = [
 
 [[package]]
 name = "parsql-scramdb"
-version = "0.6.0"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4ef84545f8d9b06bf4ce5c10f9b529a9f4dd63afcd1b9c715e706b10f4553af0"
 dependencies = [
  "async-trait",
  "deadpool-postgres",
@@ -801,7 +809,9 @@ dependencies = [
 
 [[package]]
 name = "parsql-sqlite"
-version = "0.6.0"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fce5b44f654f83fb9eb9712221f0148379a0a260977349091f5ada9deaf56c10"
 dependencies = [
  "async-trait",
  "parsql-core",
@@ -812,7 +822,9 @@ dependencies = [
 
 [[package]]
 name = "parsql-tokio-postgres"
-version = "0.6.0"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0b5b6300e20b93e34bff67364f7be91e87d1dd7ac621406f503406255a15b2dc"
 dependencies = [
  "async-trait",
  "parsql-core",
