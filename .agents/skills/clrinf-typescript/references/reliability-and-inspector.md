@@ -21,4 +21,4 @@ Event Inspector yalnızca geliştirme aracıdır; uygulama import yoluna eklenme
 - **Varsayılanlar:** `HOST=127.0.0.1`, `PORT=4200`. `NATS_URL` yoksa standalone modda açılır; `NATS_URL` tanımlıysa başlangıçta bağlantı ve subscription flush zorunludur (aksi halde başlatma başarısız olur). Core NATS kullanır (JetStream kalıcılığı yoktur).
 - **Uç Noktalar:** `GET /health` (`200` veya NATS kopuksa `503`), `GET /api/events` (`correlation_id` / `tenant_id` filtreli), `POST /api/events`, `DELETE /api/events`, `GET /api/waterfall`, `POST /api/replay` (yalnız Inspector içi; `publish:true` reddedilir), `POST /api/simulate`, `/ws`.
 - **Bellek ve Trafik Sınırları:** Geçmiş en fazla `500` olay ve `1 MiB` serileştirilmiş veri; olay/HTTP/NATS giriş üst sınırı `256 KiB`; maks. `32` WebSocket istemcisi (`2 MiB` backpressure).
-- **Güvenlik Sınırı:** Üretim güvenlik sınırı değildir. Loopback dışı bağlama için `INSPECTOR_TOKEN` ayarlayın (`INSPECTOR_ALLOW_UNAUTHENTICATED=true` yalnızca açık geliştirme istisnasıdır).
+- **Güvenlik Sınırı:** Üretim güvenlik sınırı değildir. Loopback dışı bağlama için `INSPECTOR_TOKEN` zorunludur; kimlik doğrulama devre dışı bırakılmamalıdır.

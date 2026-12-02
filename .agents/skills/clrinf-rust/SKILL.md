@@ -55,6 +55,8 @@ impl BusinessRule<Order> for CheckMinimumOrderAmount {
 
 ## 4. Hızlı Başlangıç ve Doğrulama
 
+- **Güvenli doğrulama sınırı:** Varsayılan doğrulama komutları (`cargo test`, `cargo clippy`, `cargo fmt --check`, `clrinfrs lint`) yerel ve zararsızdır. Canlı/üretim veritabanlarına şema değişikliği veya canlı DB testi kullanıcı onayı olmadan çalıştırılmaz.
+
 ```bash
 export CLRINF_CONFORMANCE_DIR="$PWD/tests/conformance/fixtures"
 cargo test --manifest-path core/rust/Cargo.toml --workspace
