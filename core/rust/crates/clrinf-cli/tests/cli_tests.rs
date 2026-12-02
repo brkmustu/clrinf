@@ -22,6 +22,11 @@ fn test_flat_project_generation() {
     assert!(output.status.success());
     let proj_root = temp_dir.join("MyFlatService");
     assert!(proj_root.join("Cargo.toml").exists());
+    let cargo_toml = fs::read_to_string(proj_root.join("Cargo.toml")).unwrap();
+    assert!(
+        cargo_toml.contains("axum = \"0.8\""),
+        "flat template Cargo.toml must depend on axum 0.8"
+    );
     assert!(proj_root.join("src/main.rs").exists());
     assert!(proj_root.join("src/models.rs").exists());
     assert!(proj_root.join("src/routes.rs").exists());
@@ -69,6 +74,12 @@ fn test_clean_cqrs_project_generation() {
         proj_root
             .join("crates/EnterpriseApp-api/src/main.rs")
             .exists()
+    );
+    let api_cargo =
+        fs::read_to_string(proj_root.join("crates/EnterpriseApp-api/Cargo.toml")).unwrap();
+    assert!(
+        api_cargo.contains("axum = \"0.8\""),
+        "clean-cqrs API template Cargo.toml must depend on axum 0.8"
     );
 
     // Test linter on this freshly generated clean CQRS project

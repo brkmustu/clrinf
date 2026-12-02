@@ -68,7 +68,7 @@ edition = "2024"
 tokio = {{ version = "1.0", features = ["full"] }}
 serde = {{ version = "1.0", features = ["derive"] }}
 serde_json = "1.0"
-axum = "0.7"
+axum = "0.8"
 async-trait = "0.1"
 "#
         );
@@ -214,7 +214,7 @@ edition = "2024"
 [dependencies]
 {name}-core = {{ path = "../{name}-core" }}
 tokio = {{ version = "1.0", features = ["full"] }}
-axum = "0.7"
+axum = "0.8"
 serde = {{ version = "1.0", features = ["derive"] }}
 serde_json = "1.0"
 "#
@@ -408,7 +408,7 @@ edition = "2024"
 {name}-application = {{ path = "../{name}-application" }}
 {name}-infra = {{ path = "../{name}-infra" }}
 tokio = {{ version = "1.0", features = ["full"] }}
-axum = "0.7"
+axum = "0.8"
 serde = {{ version = "1.0", features = ["derive"] }}
 serde_json = "1.0"
 "#
