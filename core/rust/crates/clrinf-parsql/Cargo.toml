@@ -16,12 +16,12 @@ scramdb-tls = ["scramdb", "parsql-scramdb/tls"]
 [dependencies]
 clrinf-core = { version = "0.2.2", path = "../clrinf-core" }
 clrinf-adapters = { version = "0.2.2", path = "../clrinf-adapters", default-features = false, optional = true }
-parsql-core = { version = "0.6.1" }
-parsql-sqlite = { version = "0.6.1", features = ["tokio"], optional = true }
+parsql-core = { version = "0.6.2" }
+parsql-sqlite = { version = "0.6.2", features = ["tokio"], optional = true }
 rusqlite = { version = "0.37.0", features = ["bundled"], optional = true }
-parsql-deadpool-postgres = { version = "0.6.1", optional = true }
+parsql-deadpool-postgres = { version = "0.6.2", optional = true }
 tokio-postgres = { version = "0.7.13", optional = true }
-parsql-scramdb = { version = "0.6.1", default-features = false, features = ["pool"], optional = true }
+parsql-scramdb = { version = "0.6.2", default-features = false, features = ["pool"], optional = true }
 async-trait = "0.1"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
